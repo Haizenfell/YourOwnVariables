@@ -27,9 +27,9 @@ public record YovDeltaOperation(Type type, String variable, String operand) {
                 if (operand == null) {
                     throw new IllegalArgumentException(type + " requires an amount.");
                 }
-                new BigDecimal(operand);
+                // Parse once on the owner, after checking its configured input limit.
             }
-            case CLEAR -> {
+            case CLEAR, READ -> {
                 variable = null;
                 operand = null;
             }
@@ -56,11 +56,16 @@ public record YovDeltaOperation(Type type, String variable, String operand) {
         return new YovDeltaOperation(Type.CLEAR, null, null);
     }
 
+    static YovDeltaOperation read() {
+        return new YovDeltaOperation(Type.READ, null, null);
+    }
+
     public enum Type {
         SET,
         DELETE,
         ADD,
         REMOVE,
-        CLEAR
+        CLEAR,
+        READ
     }
 }

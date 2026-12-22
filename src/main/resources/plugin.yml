@@ -3,7 +3,8 @@ main: yov.YOVPlugin
 version: '${project.version}'
 author: Haizenfell
 api-version: '26.3'
-depend: [PlaceholderAPI, HuskSync]
+depend: [HuskSync]
+softdepend: [PlaceholderAPI]
 libraries:
   # YOV uses a separate request/ack channel on the Redis configured in HuskSync.
   # Paper downloads and caches the required library.

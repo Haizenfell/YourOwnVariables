@@ -1,6 +1,6 @@
 # YourOwnVariables Java API
 
-This reference describes the public API of YourOwnVariables 6.0. For installation, server configuration, commands, and PlaceholderAPI syntax, see the project README.
+This reference covers the local 6.1-SNAPSHOT build. The published 6.0 API remains usable for existing integrations. Installation, server configuration, commands and placeholder syntax are in the [README](README.md).
 
 YOV stores string variables for players. Commands, placeholders, and the Java API use the same UUID-based player data, persisted as HuskSync custom data. There are no world or global variables.
 
@@ -55,7 +55,7 @@ The API provider remains stable across a successful `/yov reload`; it delegates 
 
 ## Player identity and variable names
 
-Use UUID overloads whenever the UUID is known. Player names are lookup conveniences, not storage keys, and name-based overloads depend on the names known to the local server or HuskSync. YOV does not create an arbitrary new HuskSync player record for an unknown name or UUID.
+Prefer UUIDs for all persistent changes. For a player on a different backend or offline, YOV checks the exact stored name returned by HuskSync. A different capitalization can cause a refusal. Multiple users sharing the exact same name cannot be disambiguated by this lookup. Unknown users are never created by a mutation.
 
 Variable names are trimmed and converted to lowercase using `Locale.ROOT`. An empty normalized name is invalid. `normalizeVariable(String)` returns the normalized name, or `null` for a null or empty input. Size limits are checked separately when data is loaded or changed.
 
@@ -186,13 +186,13 @@ yov.getCurrentVariables(playerId).thenAccept(variables -> {
 | `getCurrentVariables(UUID playerId)` | `CompletableFuture<Map<String, String>>` containing an immutable snapshot. |
 | `getCurrentVariables(String playerName)` | The same snapshot read using a player name. |
 
-For a local online player, these methods await the current session's readiness and read the resulting snapshot. Otherwise, they wait for earlier accepted YOV offline writes in this server process and use HuskSync's current-data API. Missing configured defaults are added to the returned data. A read does not by itself persist that default backfill.
+For a local online player, YOV awaits readiness and reads the resulting snapshot. Nonlocal reads wait for earlier accepted YOV writes in this process. If HuskSync reports an owner, YOV asks that backend for its ready snapshot with a `READ` request. The reply reflects the live map, including any removed defaults. A missing reply, an unready owner, a transfer or an oversized reply causes an exceptional completion. A read never consumes a mutation receipt.
 
 An absent key produces `Optional.empty()`. A missing HuskSync player record, storage failure, or timeout can complete the future exceptionally. These conditions must not be treated as a confirmed zero balance or an absent variable.
 
 The user-lookup and data-read timeouts are configured under `husksync.offline-user-lookup-timeout-millis` and `husksync.offline-data-read-timeout-millis`. A read queued after an accepted write still waits for that write's completion to preserve local ordering.
 
-For a player active on another backend, HuskSync determines the current snapshot available to its API. This is not a transactional RPC read of that backend's latest in-memory YOV value, and it does not provide globally linearizable reads. Prefer local ready reads on the backend owning the session for live menus and gameplay.
+Without an owner YOV checks for an online player through HuskSync and verifies the stored snapshot against the login cache. Missing defaults are added to offline results without persisting the backfill. An unreadable snapshot or inconsistent cache causes an exceptional completion. Checks start in batches of 32 per tick. A snapshot can change before a later write. Prefer local ready reads on the owning backend for live menus and gameplay. Deploy the same version throughout the cluster because older YOV releases do not support `READ`.
 
 ## Mutations
 
@@ -229,11 +229,30 @@ yov.addVariable(playerId, "coins", new BigDecimal("10.50"))
 
 Numeric operations use `BigDecimal`. They fail if an existing value is not numeric or the operand/result exceeds configured size protections. YOV does not impose economy rules such as nonnegative balances or positive amounts; apply those rules in your own integration. A separate read followed by a write is not an atomic conditional update.
 
+### Shared player variables
+
+All backends in the same HuskSync cluster use one set of variables per UUID. Submit each change once. For example, a plugin on one backend can credit a player connected to another. After the credit succeeds, use `getCurrentVariable(playerId, "coins")` from any backend to read the balance. The fast `getVariable` method reads only the ready snapshot of a player connected to the calling server.
+
+```java
+UUID playerId = player.getUniqueId();
+yov.addVariable(playerId, "coins", new BigDecimal("5")).whenComplete((result, error) -> {
+    if (error != null) {
+        plugin.getLogger().warning(error.getMessage());
+    } else if (result.failed()) {
+        plugin.getLogger().warning(result.message());
+    }
+});
+```
+
+When a background call sees a local session, YOV checks that the same session is still active before applying the scheduled mutation. A call that first reaches YOV after the player leaves can use the remote or offline route. If a timeout leaves the outcome unclear, reconcile the original operation before considering another credit.
+
 ### Local online players
 
 For a ready local player, YOV updates HuskSync's active custom-data store before publishing the new local snapshot. Success confirms this active session update; it does not mean that a new durable SQL snapshot has already been written. HuskSync controls online persistence and server-transfer saves.
 
 If a local player is still synchronizing, accepted changes are queued, merged into the incoming data, and completed when their application is resolved. Normally their futures complete when the final snapshot is published. In a partial failure, changes already applied by HuskSync can still report success while the session itself fails readiness. Do not use mutation completion as a substitute for `whenPlayerReady`.
+
+YOV withdraws readiness at the first of its quit monitor and its HuskSync disconnect-save handler. The listener keeps its Bukkit registration order across `/yov reload`. Finish gameplay changes before quit. An operation in the HuskSync disconnect-save event is too late. If another listener replaces the prepared YOV section, queued changes will report an unconfirmed outcome. Read the resulting state before deciding how to proceed. A deliberate full snapshot restore can still replace earlier successful updates.
 
 ### Players on another backend
 
@@ -243,11 +262,13 @@ This path does not apply an old full player snapshot to an online player. Unrela
 
 ### Confirmed offline players
 
-Within one server process, offline mutations are queued per UUID. YOV checks ownership and server-switch markers, reads the latest database snapshot, changes YOV's custom data, and inserts a new HuskSync snapshot. It verifies the inserted snapshot ID and database head, and invalidates the offline login cache only while Redis atomically confirms that no server owns or is transferring the player.
+Offline mutations retain the per-UUID queue in this process. Before editing, YOV checks ownership and switch markers and waits for HuskSync's online lookup window. A live response without a checkout blocks offline editing. YOV then reads the database and the binary login cache without consuming the cached snapshot. It verifies a second time under an expiring Redis lease shared by cooperating YOV backends. Competing callers can receive an explicit conflict.
 
-Standard HuskSync SQL timestamps can have one-second precision. Consecutive offline edits may wait asynchronously for the next timestamp interval rather than create ambiguous ordering or future-dated data.
+YOV edits only the serialized `yov:variables` payload in a new copy. Other serialized sections survive even when their plugins are absent on the editing server. The save requires a confirmed snapshot ID, an unchanged login cache, no checkout or switch, and the same lease token. Failed confirmation triggers an attempted rollback of that provisional version.
 
-These checks reduce races but are not a distributed transaction. HuskSync 4.1 does not expose a compare-and-swap operation covering its SQL and Redis state. Concurrent offline edits of the same UUID from different YOV servers can still overwrite one another. If a balance requires strict cross-server accounting, route its offline writes through one responsible service or use a transactional store designed for that purpose.
+For offline profiles YOV reads the packed history and uses its precise timestamps to resolve ties within one SQL second. It makes this check even when a restored login cache matches the first SQL row. It refuses unresolved ties and discrepancies with Redis. Subsequent offline writes may wait for the next timestamp second. A history lookup may read several snapshots, so use fast local reads for frequent checks.
+
+The lease coordinates updated YOV instances. HuskSync, older YOV builds and direct database writers can still race with a save. Redis and SQL have no shared transaction. Deploy the same version on every backend. Keep a separate durable transaction record for one-time payments or rewards.
 
 ### Ambiguous results and retries
 
@@ -257,7 +278,7 @@ A network timeout, lost acknowledgement, cancellation, failed snapshot confirmat
 
 Do not automatically retry `addVariable` or `remVariable` after an ambiguous outcome: the first operation may have applied. Read and reconcile the player's data or use an application-level transaction record before deciding what to do next. Repeating `setVariable` can also overwrite an intervening update, even though setting the same value is otherwise idempotent.
 
-During `/yov reload`, new mutations are briefly rejected while accepted work drains. If draining cannot complete safely, the reload is aborted. In-flight API work may also fail during plugin disable, so handle both failed operation results and exceptional completions.
+A reload prepares Redis connections in the background. The active runtime can reject new mutations briefly while accepted work drains. If it cannot finish safely, reload is aborted. Handle failed results and exceptions during plugin disable.
 
 ## Operation results
 
@@ -309,6 +330,7 @@ Queue admission failures can be returned as unsuccessful operation results or, f
 | `hasPlayerSnapshot(UUID playerId)` | Ready local snapshot check; currently equivalent to `isPlayerReady`. |
 | `hasPlayerSnapshot(String playerName)` | Name-based ready local snapshot check. |
 | `isPlayerLoaded(String playerName)` | Deprecated compatibility method for local readiness; prefer UUID-based `isPlayerReady`. |
+| `getMaxValueBytes()` | Current UTF-8 byte limit for values and string numeric inputs. |
 | `getKnownVariableNames()` | Sorted names from ready local players and configured defaults, not every offline player in the network. |
 | `normalizeVariable(String variable)` | Trimmed lowercase name, or `null` when empty/null. |
 
@@ -316,7 +338,7 @@ Queue admission failures can be returned as unsuccessful operation results or, f
 
 Prefer the Java API when you control the dependent plugin. It avoids placeholder parsing and offers explicit readiness and error handling.
 
-If an integration can only read PlaceholderAPI, `%yov_player_key:<variable>%` and the `%rounded_player_key...%` forms return the configured `placeholders.loading-value` while the local player is not ready or no player context is provided. After readiness, an absent variable returns the literal string `null`; rounded placeholders also return it for invalid numeric input or unsupported output size.
+With PlaceholderAPI installed, prefer `%yov_player_key:<variable>%` and `%yov_rounded_player_key_2:<variable>%`. The legacy `%rounded_player_key...%` alias is available when its identifier is free. Before readiness or without a player, YOV returns the configured loading value. Missing variables, unsupported rounded output sizes and invalid numeric input yield the literal string `null` after readiness.
 
 There is no `%yov_player_loaded%` placeholder. A placeholder consumer must treat the loading marker as unavailable data and avoid triggering actions from it. If an action must reliably wait for readiness, use `YOVPlayerReadyEvent` or `whenPlayerReady(UUID)`.
 

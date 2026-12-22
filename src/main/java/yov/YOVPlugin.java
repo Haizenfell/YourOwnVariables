@@ -18,11 +18,11 @@ import yov.husksync.HuskSyncYovListener;
 import yov.listener.PapiExpansionListener;
 import yov.listener.PlayerPreloadListener;
 import yov.metrics.YOVMetrics;
-import yov.placeholder.RoundedPlaceholder;
-import yov.placeholder.VarPlayerKeyPlaceholder;
 import yov.service.VariableService;
 
 import java.io.File;
+import java.util.concurrent.CompletableFuture;
+import java.util.logging.Level;
 
 public class YOVPlugin extends JavaPlugin {
 
@@ -36,10 +36,11 @@ public class YOVPlugin extends JavaPlugin {
     private volatile VariableLimits variableLimits;
     private volatile YOVMetrics metrics;
     private volatile boolean reloadInProgress;
-    private volatile RuntimeServices pendingReload;
+    private volatile Reload pendingReload;
 
-    private VarPlayerKeyPlaceholder varPlayerKeyPlaceholder;
-    private RoundedPlaceholder roundedPlaceholder;
+    private HuskSyncYovListener syncListener;
+    private PlayerPreloadListener preloadListener;
+    private PapiExpansionListener placeholders;
 
     @Override
     public void onEnable() {
@@ -51,7 +52,7 @@ public class YOVPlugin extends JavaPlugin {
             return;
         }
 
-        RuntimeServices runtime = createServices();
+        RuntimeServices runtime = createServices(false);
         if (runtime == null) {
             getLogger().severe("Failed to initialize YOV. Disabling plugin.");
             Bukkit.getPluginManager().disablePlugin(this);
@@ -61,7 +62,7 @@ public class YOVPlugin extends JavaPlugin {
         try {
             primeOnlinePlayers(runtime);
         } catch (RuntimeException error) {
-            getLogger().log(java.util.logging.Level.SEVERE,
+            getLogger().log(Level.SEVERE,
                     "Could not prepare online YOV player snapshots. Disabling YOV.", error);
             runtime.service().shutdown();
             runtime.store().close();
@@ -79,22 +80,18 @@ public class YOVPlugin extends JavaPlugin {
         registerCommand();
         registerRuntimeListeners();
         continueOnlinePlayerLoading(runtime);
-        if (!registerPlaceholdersChecked()) {
-            getLogger().severe("Failed to register required PlaceholderAPI expansions. Disabling YOV.");
-            Bukkit.getPluginManager().disablePlugin(this);
-        }
+        registerPlaceholders();
     }
 
     @Override
     public void onDisable() {
         reloadInProgress = false;
-        RuntimeServices pending = pendingReload;
+        Reload pending = pendingReload;
         pendingReload = null;
-        if (pending != null) {
-            pending.service().shutdown();
-            pending.store().close();
-        }
+        if (pending != null) pending.replacement().discard();
         HandlerList.unregisterAll(this);
+        syncListener = null;
+        preloadListener = null;
         if (api instanceof YOVApiImpl implementation) implementation.shutdown();
         if (variableService != null) variableService.shutdown();
         Bukkit.getScheduler().cancelTasks(this);
@@ -147,157 +144,117 @@ public class YOVPlugin extends JavaPlugin {
             return;
         }
 
-        RuntimeServices replacement = createServices();
-        if (replacement == null) {
-            restoreReloadConfig(previousConfig);
+        RuntimeServices replacement = createServices(true);
+        String requestedConfig = getConfig().saveToString();
+        long waitMillis = Math.max(0L, getConfig().getLong("husksync.shutdown-wait-millis", 5000L));
+        applyConfigSnapshot(previousConfig);
+        if (replacement == null || !isEnabled()) {
+            if (replacement != null) replacement.discard();
             reloadInProgress = false;
             sender.sendMessage(PREFIX + "§cReload failed. See console.");
             return;
         }
-        pendingReload = replacement;
 
-        VariableService previousService = variableService;
-        HuskSyncVariableStore previousStore = variableStore;
-        long waitMillis = Math.max(0L, getConfig()
-                .getLong("husksync.shutdown-wait-millis", 5000L));
-        java.util.concurrent.CompletableFuture<Boolean> serviceDrain = previousService == null
-                ? java.util.concurrent.CompletableFuture.completedFuture(true)
-                : previousService.prepareCloseForReload(waitMillis);
-        java.util.concurrent.CompletableFuture<Boolean> storeDrain = previousStore == null
-                ? java.util.concurrent.CompletableFuture.completedFuture(true)
-                : previousStore.prepareCloseForReload();
+        Reload reload = new Reload(sender, variableService, variableStore, replacement, requestedConfig, waitMillis);
+        pendingReload = reload;
+        CompletableFuture.runAsync(replacement.store()::connectRedis).whenComplete((unused, error) ->
+                scheduleReloadStep(reload, () -> {
+                    if (error != null) {
+                        abortReload(reload, "could not connect to Redis.", error);
+                    } else {
+                        drainPreviousRuntime(reload);
+                    }
+                }));
+    }
 
-        serviceDrain.thenCombine(storeDrain, (serviceReady, storeReady) ->
-                Boolean.TRUE.equals(serviceReady) && Boolean.TRUE.equals(storeReady))
-                .whenComplete((drained, error) -> {
-            Runnable completion = () -> finishReload(
-                    sender, previousService, previousStore, replacement,
-                    previousConfig, Boolean.TRUE.equals(drained), error);
-            if (Bukkit.isPrimaryThread()) {
-                completion.run();
+    private void scheduleReloadStep(Reload reload, Runnable step) {
+        if (pendingReload != reload || !isEnabled()) return;
+        try {
+            Bukkit.getScheduler().runTask(this, () -> {
+                if (pendingReload != reload || !isEnabled()) return;
+                try {
+                    step.run();
+                } catch (RuntimeException | LinkageError error) {
+                    if (pendingReload == reload) abortReload(reload, "could not prepare the new runtime.", error);
+                    else getLogger().log(Level.SEVERE, "Error after installing the new YOV runtime.", error);
+                }
+            });
+        } catch (RuntimeException error) {
+            if (pendingReload != reload) return;
+            reload.previousService().abortCloseForReload();
+            reload.previousStore().abortCloseForReload();
+            reload.replacement().discard();
+            pendingReload = null;
+            reloadInProgress = false;
+            getLogger().log(Level.WARNING, "Could not schedule YOV reload.", error);
+        }
+    }
+
+    private void drainPreviousRuntime(Reload reload) {
+        CompletableFuture<Boolean> serviceDrain = reload.previousService().prepareCloseForReload(reload.waitMillis());
+        CompletableFuture<Boolean> storeDrain = reload.previousStore().prepareCloseForReload();
+        if (serviceDrain.isDone() && storeDrain.isDone()) {
+            finishReload(reload, serviceDrain.join() && storeDrain.join(), null);
+            return;
+        }
+        serviceDrain.thenCombine(storeDrain, (serviceReady, storeReady) -> serviceReady && storeReady)
+                .whenComplete((drained, error) -> scheduleReloadStep(reload,
+                        () -> finishReload(reload, Boolean.TRUE.equals(drained), error)));
+    }
+
+    private void abortReload(Reload reload, String reason, Throwable error) {
+        reload.previousService().abortCloseForReload();
+        reload.previousStore().abortCloseForReload();
+        pendingReload = null;
+        reload.replacement().discard();
+        reloadInProgress = false;
+        if (error != null) getLogger().log(Level.WARNING, "YOV reload aborted. " + reason, error);
+        reload.sender().sendMessage(PREFIX + "§cReload aborted: " + reason);
+    }
+
+    private void finishReload(Reload reload, boolean drained, Throwable error) {
+        VariableService previousService = reload.previousService();
+        HuskSyncVariableStore previousStore = reload.previousStore();
+        RuntimeServices replacement = reload.replacement();
+        if (error != null || !drained || variableService != previousService || variableStore != previousStore
+                || !previousService.finishCloseForReload()) {
+            abortReload(reload, "pending synchronizations or writes did not finish in time.", error);
+            return;
+        }
+
+        primeOnlinePlayers(replacement);
+        if (!previousStore.transferReloadStateTo(replacement.store()) || !previousStore.finishCloseForReload()) {
+            abortReload(reload, "the cross-server request ledger changed during reload.", null);
+            return;
+        }
+
+        pendingReload = null;
+        try {
+            unregisterPlaceholders();
+            applyConfigSnapshot(reload.requestedConfig());
+            if (!isEnabled() || !installServices(replacement)) {
+                replacement.discard();
+                Bukkit.getPluginManager().disablePlugin(this);
                 return;
             }
-            try {
-                Bukkit.getScheduler().runTask(this, completion);
-            } catch (RuntimeException schedulingError) {
-                if (previousService != null) previousService.abortCloseForReload();
-                if (previousStore != null) previousStore.abortCloseForReload();
-                if (pendingReload == replacement) pendingReload = null;
-                replacement.service().shutdown();
-                replacement.store().close();
-                restoreReloadConfig(previousConfig);
-                reloadInProgress = false;
-                getLogger().warning("Could not finish YOV reload on the main thread: "
-                        + schedulingError.getMessage());
-            }
-        });
+            registerRuntimeListeners();
+            previousService.shutdownForReload();
+            replacement.service().flushDefaultBackfills();
+            registerCommand();
+            continueOnlinePlayerLoading(replacement);
+            registerPlaceholders();
+            reload.sender().sendMessage(PREFIX + "§aReload complete.");
+        } finally {
+            reloadInProgress = false;
+        }
     }
 
-    private void finishReload(CommandSender sender,
-                              VariableService previousService,
-                              HuskSyncVariableStore previousStore,
-                              RuntimeServices replacement,
-                              String previousConfig,
-                              boolean drained,
-                              Throwable error) {
-        if (!isEnabled() || pendingReload != replacement) {
-            if (previousService != null) previousService.abortCloseForReload();
-            if (previousStore != null) previousStore.abortCloseForReload();
-            if (pendingReload == replacement) pendingReload = null;
-            replacement.service().shutdown();
-            replacement.store().close();
-            restoreReloadConfig(previousConfig);
-            reloadInProgress = false;
-            return;
-        }
-
-        boolean runtimeUnchanged = variableService == previousService && variableStore == previousStore;
-        boolean serviceReady = previousService == null || previousService.finishCloseForReload();
-        if (error != null || !drained || !runtimeUnchanged || !serviceReady) {
-            if (previousService != null) previousService.abortCloseForReload();
-            if (previousStore != null) previousStore.abortCloseForReload();
-            pendingReload = null;
-            replacement.service().shutdown();
-            replacement.store().close();
-            restoreReloadConfig(previousConfig);
-            reloadInProgress = false;
-            if (error != null) {
-                getLogger().warning("Failed while waiting to reload YOV: " + error.getMessage());
-            }
-            sender.sendMessage(PREFIX
-                    + "§cReload aborted: pending HuskSync writes did not finish in time.");
-            return;
-        }
-
-        try {
-            primeOnlinePlayers(replacement);
-        } catch (RuntimeException preparationError) {
-            if (previousService != null) previousService.abortCloseForReload();
-            if (previousStore != null) previousStore.abortCloseForReload();
-            pendingReload = null;
-            replacement.service().shutdown();
-            replacement.store().close();
-            restoreReloadConfig(previousConfig);
-            reloadInProgress = false;
-            getLogger().log(java.util.logging.Level.WARNING,
-                    "Could not prepare replacement YOV snapshots.", preparationError);
-            sender.sendMessage(PREFIX + "§cReload aborted while preparing player snapshots.");
-            return;
-        }
-
-        boolean receiptsTransferred = previousStore == null
-                || previousStore.transferReloadStateTo(replacement.store());
-        if (!receiptsTransferred
-                || (previousStore != null && !previousStore.finishCloseForReload())) {
-            if (previousService != null) previousService.abortCloseForReload();
-            if (previousStore != null) previousStore.abortCloseForReload();
-            pendingReload = null;
-            replacement.service().shutdown();
-            replacement.store().close();
-            restoreReloadConfig(previousConfig);
-            reloadInProgress = false;
-            sender.sendMessage(PREFIX
-                    + "§cReload aborted: the cross-server request ledger changed during reload.");
-            return;
-        }
-
-        HandlerList.unregisterAll(this);
-        unregisterPlaceholders();
-
-        if (!installServices(replacement)) {
-            pendingReload = null;
-            replacement.service().shutdown();
-            replacement.store().close();
-            reloadInProgress = false;
-            sender.sendMessage(PREFIX + "§cReload failed while activating cross-server editing.");
-            Bukkit.getPluginManager().disablePlugin(this);
-            return;
-        }
-        replacement.service().flushDefaultBackfills();
-        if (previousService != null) previousService.shutdownForReload();
-        pendingReload = null;
-
-        registerCommand();
-        registerRuntimeListeners();
-        continueOnlinePlayerLoading(replacement);
-        if (!registerPlaceholdersChecked()) {
-            reloadInProgress = false;
-            sender.sendMessage(PREFIX
-                    + "§cReload failed: required PlaceholderAPI expansions could not be registered.");
-            Bukkit.getPluginManager().disablePlugin(this);
-            return;
-        }
-
-        reloadInProgress = false;
-        sender.sendMessage(PREFIX + "§aReload complete.");
-    }
-
-    private void restoreReloadConfig(String snapshot) {
+    private void applyConfigSnapshot(String snapshot) {
         try {
             getConfig().loadFromString(snapshot);
         } catch (InvalidConfigurationException error) {
-            getLogger().log(java.util.logging.Level.SEVERE,
-                    "Could not restore the previous YOV configuration after an aborted reload. "
+            getLogger().log(Level.SEVERE,
+                    "Could not apply the YOV configuration snapshot. "
                             + "Disabling YOV to avoid a mixed runtime.", error);
             Bukkit.getPluginManager().disablePlugin(this);
         }
@@ -311,48 +268,27 @@ public class YOVPlugin extends JavaPlugin {
             getConfig().loadFromString(parsed.saveToString());
             return true;
         } catch (Exception error) {
-            getLogger().log(java.util.logging.Level.SEVERE,
+            getLogger().log(Level.SEVERE,
                     "Could not parse config.yml; the current runtime was left unchanged.", error);
             return false;
         }
     }
 
     public void registerPlaceholders() {
-        if (registerPlaceholdersChecked()) return;
-        getLogger().severe("Failed to register required PlaceholderAPI expansions. Disabling YOV.");
-        Bukkit.getPluginManager().disablePlugin(this);
-    }
-
-    private boolean registerPlaceholdersChecked() {
-        if (Bukkit.getPluginManager().getPlugin("PlaceholderAPI") == null) {
-            getLogger().severe("PlaceholderAPI is required but not installed.");
-            return false;
-        }
-
-        unregisterPlaceholders();
-
-        varPlayerKeyPlaceholder = new VarPlayerKeyPlaceholder(this, variableService);
-        roundedPlaceholder = new RoundedPlaceholder(this, variableService);
-
+        if (!Bukkit.getPluginManager().isPluginEnabled("PlaceholderAPI")) return;
         try {
-            boolean variablesRegistered = varPlayerKeyPlaceholder.register();
-            boolean roundedRegistered = roundedPlaceholder.register();
-            if (variablesRegistered && roundedRegistered) return true;
-            if (!variablesRegistered) {
-                getLogger().severe("Could not register the %yov_player_key:<variable>% expansion.");
+            if (placeholders == null) {
+                placeholders = new PapiExpansionListener(this, variableService);
+                Bukkit.getPluginManager().registerEvents(placeholders, this);
             }
-            if (!roundedRegistered) {
-                getLogger().severe("Could not register the %rounded_player_key...% expansion.");
-            }
-        } catch (RuntimeException error) {
-            getLogger().log(java.util.logging.Level.SEVERE,
-                    "PlaceholderAPI rejected a YOV expansion.", error);
+            placeholders.registerAll();
+        } catch (RuntimeException | LinkageError error) {
+            getLogger().log(Level.WARNING,
+                    "PlaceholderAPI integration is unavailable. YOV storage is still active.", error);
         }
-        unregisterPlaceholders();
-        return false;
     }
 
-    private RuntimeServices createServices() {
+    private RuntimeServices createServices(boolean deferConnection) {
         if (Bukkit.getPluginManager().getPlugin("HuskSync") == null) {
             getLogger().severe("HuskSync is required but not installed.");
             return null;
@@ -364,7 +300,7 @@ public class YOVPlugin extends JavaPlugin {
         VariableService newService = null;
         try {
             newStore = new HuskSyncVariableStore(this, newLimits, newMetrics);
-            if (!newStore.connect()) {
+            if (!(deferConnection ? newStore.prepare() : newStore.connect())) {
                 getLogger().severe("Could not connect to HuskSync API.");
                 newStore.close();
                 return null;
@@ -375,7 +311,7 @@ public class YOVPlugin extends JavaPlugin {
             new DefaultVariables(this, newService);
             return new RuntimeServices(newStore, newService, newLimits, newMetrics);
         } catch (RuntimeException | LinkageError error) {
-            getLogger().log(java.util.logging.Level.SEVERE,
+            getLogger().log(Level.SEVERE,
                     "Could not construct the YOV runtime.", error);
             if (newService != null) newService.shutdown();
             if (newStore != null) newStore.close();
@@ -387,7 +323,7 @@ public class YOVPlugin extends JavaPlugin {
         try {
             runtime.store().activateOnlineEdits(runtime.service()::applyNetworkEdit);
         } catch (RuntimeException error) {
-            getLogger().log(java.util.logging.Level.SEVERE,
+            getLogger().log(Level.SEVERE,
                     "Could not activate the YOV Redis delta channel.", error);
             return false;
         }
@@ -424,7 +360,7 @@ public class YOVPlugin extends JavaPlugin {
         if (!isEnabled() || variableService != runtime.service()
                 || variableStore != runtime.store()
                 || Bukkit.getPlayer(player.getUniqueId()) != player
-                || runtime.service().isPlayerReady(player.getUniqueId())) {
+                || !runtime.service().isSynchronizing(player)) {
             return;
         }
 
@@ -435,7 +371,7 @@ public class YOVPlugin extends JavaPlugin {
             } catch (RuntimeException error) {
                 runtime.service().failSynchronization(
                         player, "Failed to publish synchronized YOV variables.");
-                getLogger().log(java.util.logging.Level.WARNING,
+                getLogger().log(Level.WARNING,
                         "Could not publish online YOV variables for " + player.getUniqueId(), error);
             }
             return;
@@ -454,13 +390,22 @@ public class YOVPlugin extends JavaPlugin {
     }
 
     private void registerRuntimeListeners() {
-        PapiExpansionListener papiListener = new PapiExpansionListener(this);
-        Bukkit.getPluginManager().registerEvents(papiListener, this);
-        if (getConfig().getBoolean("husksync.login-preload.enabled", false)) {
-            Bukkit.getPluginManager().registerEvents(new PlayerPreloadListener(this, variableService), this);
+        // Re-registering would move MONITOR quit behind HuskSync's late snapshot
+        // listener and LOWEST save behind integrations that depend on YOV.
+        if (syncListener == null) {
+            syncListener = new HuskSyncYovListener(this, variableService, variableStore);
+            Bukkit.getPluginManager().registerEvents(syncListener, this);
+        } else {
+            syncListener.bind(variableService, variableStore);
         }
-        Bukkit.getPluginManager().registerEvents(
-                new HuskSyncYovListener(this, variableService, variableStore), this);
+        if (preloadListener != null) {
+            HandlerList.unregisterAll(preloadListener);
+            preloadListener = null;
+        }
+        if (getConfig().getBoolean("husksync.login-preload.enabled", false)) {
+            preloadListener = new PlayerPreloadListener(this, variableService);
+            Bukkit.getPluginManager().registerEvents(preloadListener, this);
+        }
     }
 
     private void registerApi() {
@@ -478,20 +423,24 @@ public class YOVPlugin extends JavaPlugin {
     }
 
     private void unregisterPlaceholders() {
-        try {
-            if (varPlayerKeyPlaceholder != null) varPlayerKeyPlaceholder.unregister();
-            if (roundedPlaceholder != null) roundedPlaceholder.unregister();
-        } catch (RuntimeException e) {
-            getLogger().warning("Failed to unregister PlaceholderAPI expansions: " + e.getMessage());
-        } finally {
-            varPlayerKeyPlaceholder = null;
-            roundedPlaceholder = null;
+        if (placeholders != null) {
+            HandlerList.unregisterAll(placeholders);
+            placeholders.unregisterAll();
         }
+        placeholders = null;
+    }
+
+    private record Reload(CommandSender sender, VariableService previousService, HuskSyncVariableStore previousStore,
+                          RuntimeServices replacement, String requestedConfig, long waitMillis) {
     }
 
     private record RuntimeServices(HuskSyncVariableStore store,
                                    VariableService service,
                                    VariableLimits limits,
                                    YOVMetrics metrics) {
+        private void discard() {
+            service.shutdown();
+            store.close();
+        }
     }
 }

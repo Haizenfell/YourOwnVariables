@@ -1,6 +1,7 @@
 package yov.api;
 
 import org.bukkit.Bukkit;
+import org.bukkit.entity.Player;
 import yov.YOVPlugin;
 import yov.config.VariableLimits;
 import yov.metrics.YOVMetrics;
@@ -46,6 +47,12 @@ public final class YOVApiImpl implements YOVApi {
     }
 
     @Override
+    public int getMaxValueBytes() {
+        VariableLimits limits = plugin.getVariableLimits();
+        return limits == null ? YOVApi.super.getMaxValueBytes() : limits.maxValueBytes();
+    }
+
+    @Override
     public String getVariable(UUID playerId, String variable) {
         return stableRead(service -> service.getPlayerValue(playerId, variable), null);
     }
@@ -69,7 +76,13 @@ public final class YOVApiImpl implements YOVApi {
 
     @Override
     public CompletableFuture<Map<String, String>> whenPlayerReady(UUID playerId) {
-        return callOnMainThread(() -> service().whenPlayerReady(playerId).thenApply(YOVApiImpl::immutableCopy));
+        if (Bukkit.isPrimaryThread()) {
+            return callOnMainThread(() -> service().whenPlayerReady(playerId).thenApply(YOVApiImpl::immutableCopy));
+        }
+        Player expected = stableRead(service -> service.sessionPlayer(playerId), null);
+        return callOnMainThread(() -> expected == null || Bukkit.getPlayer(playerId) != expected
+                ? CompletableFuture.failedFuture(new IllegalStateException("Player has no active YOV session."))
+                : service().whenPlayerReady(playerId).thenApply(YOVApiImpl::immutableCopy));
     }
 
     @Override
@@ -94,52 +107,52 @@ public final class YOVApiImpl implements YOVApi {
 
     @Override
     public CompletableFuture<YOVOperationResult> setVariable(UUID playerId, String variable, String value) {
-        return callOnMainThread(() -> service().setVariable(playerId, variable, value));
+        return mutate(session(playerId), () -> service().setVariable(playerId, variable, value));
     }
 
     @Override
     public CompletableFuture<YOVOperationResult> setVariable(String playerName, String variable, String value) {
-        return callOnMainThread(() -> service().setVariable(playerName, variable, value));
+        return mutate(session(playerName), () -> service().setVariable(playerName, variable, value));
     }
 
     @Override
     public CompletableFuture<YOVOperationResult> addVariable(UUID playerId, String variable, BigDecimal amount) {
-        return callOnMainThread(() -> service().addVariable(playerId, variable, amount));
+        return mutate(session(playerId), () -> service().addVariable(playerId, variable, amount));
     }
 
     @Override
     public CompletableFuture<YOVOperationResult> addVariable(String playerName, String variable, BigDecimal amount) {
-        return callOnMainThread(() -> service().addVariable(playerName, variable, amount));
+        return mutate(session(playerName), () -> service().addVariable(playerName, variable, amount));
     }
 
     @Override
     public CompletableFuture<YOVOperationResult> remVariable(UUID playerId, String variable, BigDecimal amount) {
-        return callOnMainThread(() -> service().remVariable(playerId, variable, amount));
+        return mutate(session(playerId), () -> service().remVariable(playerId, variable, amount));
     }
 
     @Override
     public CompletableFuture<YOVOperationResult> remVariable(String playerName, String variable, BigDecimal amount) {
-        return callOnMainThread(() -> service().remVariable(playerName, variable, amount));
+        return mutate(session(playerName), () -> service().remVariable(playerName, variable, amount));
     }
 
     @Override
     public CompletableFuture<YOVOperationResult> deleteVariable(UUID playerId, String variable) {
-        return callOnMainThread(() -> service().deleteVariable(playerId, variable));
+        return mutate(session(playerId), () -> service().deleteVariable(playerId, variable));
     }
 
     @Override
     public CompletableFuture<YOVOperationResult> deleteVariable(String playerName, String variable) {
-        return callOnMainThread(() -> service().deleteVariable(playerName, variable));
+        return mutate(session(playerName), () -> service().deleteVariable(playerName, variable));
     }
 
     @Override
     public CompletableFuture<YOVOperationResult> clearVariables(UUID playerId) {
-        return callOnMainThread(() -> service().clearPlayerVariables(playerId));
+        return mutate(session(playerId), () -> service().clearPlayerVariables(playerId));
     }
 
     @Override
     public CompletableFuture<YOVOperationResult> clearVariables(String playerName) {
-        return callOnMainThread(() -> service().clearPlayerVariables(playerName));
+        return mutate(session(playerName), () -> service().clearPlayerVariables(playerName));
     }
 
     @Override
@@ -171,6 +184,25 @@ public final class YOVApiImpl implements YOVApi {
     @Override
     public String normalizeVariable(String variable) {
         return stableRead(service -> service.normalizeVariable(variable), null);
+    }
+
+    private Player session(UUID id) {
+        return Bukkit.isPrimaryThread() ? null : stableRead(service -> service.sessionPlayer(id), null);
+    }
+
+    private Player session(String name) {
+        return Bukkit.isPrimaryThread() ? null : stableRead(service -> service.sessionPlayer(name), null);
+    }
+
+    private CompletableFuture<YOVOperationResult> mutate(Player expected,
+            Supplier<CompletableFuture<YOVOperationResult>> operation) {
+        if (expected == null) return callOnMainThread(operation);
+        return callOnMainThread(() -> {
+            if (Bukkit.getPlayer(expected.getUniqueId()) != expected) {
+                return CompletableFuture.completedFuture(YOVOperationResult.failure("Player session ended."));
+            }
+            return operation.get();
+        });
     }
 
     private <T> CompletableFuture<T> callOnMainThread(Supplier<CompletableFuture<T>> operation) {

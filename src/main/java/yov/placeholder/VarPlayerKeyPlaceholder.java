@@ -12,8 +12,14 @@ public class VarPlayerKeyPlaceholder extends PlaceholderExpansion {
     private final YOVPlugin plugin;
     private final VariableService variableService;
     private final String loadingValue;
+    private final RoundedPlaceholder rounded;
 
     public VarPlayerKeyPlaceholder(YOVPlugin plugin, VariableService variableService) {
+        this(plugin, variableService, new RoundedPlaceholder(plugin, variableService));
+    }
+
+    public VarPlayerKeyPlaceholder(YOVPlugin plugin, VariableService variableService, RoundedPlaceholder rounded) {
+        this.rounded = rounded;
         this.plugin = plugin;
         this.variableService = variableService;
         String configured = plugin.getConfig().getString("placeholders.loading-value", "loading");
@@ -42,7 +48,9 @@ public class VarPlayerKeyPlaceholder extends PlaceholderExpansion {
 
     @Override
     public @Nullable String onPlaceholderRequest(@Nullable Player player, @NotNull String identifier) {
-        if (identifier.isBlank()) return "null";
+        if (identifier.startsWith("rounded_")) {
+            return rounded.onPlaceholderRequest(player, identifier.substring("rounded_".length()));
+        }
         if (!identifier.startsWith("player_key:")) return "null";
         if (player == null) return loadingValue;
 

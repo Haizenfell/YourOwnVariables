@@ -2,7 +2,7 @@
 
 ## API dependency (JitPack)
 
-Add the JitPack repository and depend on `com.github.Haizenfell:YourOwnVariables`. The examples use the GitHub tag `6.0`; you can also pin a commit SHA. The version must identify a revision pushed to GitHub, not just a version written in `pom.xml`.
+The published `6.0` coordinates below cover the original API. To compile against this working tree, run `mvn install` and use the local `yov:YourOwnVariables:6.1-SNAPSHOT` dependency described below. Once a revision containing the changes has been published, JitPack can also resolve its commit SHA.
 
 ### Maven
 
@@ -61,6 +61,8 @@ YOV manages player variables only. It does not provide world, global, or server 
 - Fast reads from immutable local snapshots without Redis or database queries.
 - A readiness event and future that expose data after HuskSync synchronization and player unlock.
 - Queued mutations while a local player is synchronizing.
+- One shared set of variables per player UUID across the HuskSync cluster.
+- Guarded offline edits that preserve packed data belonging to other plugins.
 - Variable-only operations routed to the backend owning a remote player.
 - Missing default variables restored on every load.
 - Decimal arithmetic with BigDecimal and optional rounded placeholders.
@@ -76,26 +78,26 @@ The project targets these versions:
 | Java | 26 or newer |
 | Paper API | `26.3.build.205-stable` |
 | HuskSync | `4.1.0+26.3` |
-| PlaceholderAPI | `2.12.3` |
+| PlaceholderAPI (optional) | `2.12.3` |
 
-HuskSync and PlaceholderAPI are required dependencies. HuskSync must use `synchronization.mode: LOCKSTEP`. YOV refuses to initialize in `DELAY` mode because it cannot safely identify the backend owning a player in that mode.
+HuskSync is required and must use `synchronization.mode: LOCKSTEP`. YOV needs a working Redis connection at startup. PlaceholderAPI is optional. Missing, occupied or rejected expansions leave commands, the Java API and storage available.
 
 Paper downloads and caches the Lettuce library declared in `plugin.yml`. It is not a separate server plugin.
 
 ## Installation and network setup
 
-1. Install compatible HuskSync and PlaceholderAPI versions on each participating Paper backend.
+1. Install HuskSync on every backend. Add PlaceholderAPI where placeholders are needed.
 2. Configure HuskSync's database, Redis connection, and `LOCKSTEP` synchronization mode.
 3. Assign a unique HuskSync server name to every backend.
 4. Put the YOV JAR in each backend's `plugins` directory.
 5. Start the servers, then edit `plugins/YourOwnVariables/config.yml` and `default_variables.yml`.
 6. Apply YOV configuration changes with `/yov reload`.
 
-Install YOV on every Paper backend that reads or changes variables, including spawn servers. Do not install it on Velocity.
+Install the same YOV build on **every Paper backend that can save into the shared HuskSync database**, including lobbies and fallback servers. A backend missing the serializer can drop `yov:variables` when it saves a player. Verify startup logs before opening the proxy to players. YOV runs on Paper.
 
 Backends sharing variables must use the same logical HuskSync cluster, Redis, and database. Backend names must be unique across the entire shared cluster. For example, `spawn-eu`, `survival-eu`, `spawn-us`, and `survival-us` can share one data set while two Velocity proxies route players to them. Independent HuskSync clusters have independent variables.
 
-The Redis account must allow YOV's request/ack channels, expiring receipt keys, the relevant HuskSync keys, and `EVAL` for guarded offline cache invalidation. Cross-region operations depend on the latency and availability of the shared infrastructure.
+The Redis account needs YOV request/ack channels, receipt keys, expiring `yov:<cluster>:offline:<uuid>` leases, access to the relevant HuskSync keys and `EVAL` for conditional cache and lease removal. Cross-region operations depend on the latency and availability of the shared infrastructure.
 
 ## Storage and variable names
 
@@ -130,7 +132,7 @@ All commands require `yov.admin`, which defaults to operators.
 | `/yov rem <variable> <amount> [player] [-s]` | Subtract a decimal amount. |
 | `/yov delete <variable> [player] [-s]` | Delete one variable. |
 | `/yov check <variable> [player]` | Read a current value. |
-| `/yov userclear <player>` | Clear a player's variables. |
+| `/yov userclear <player> [-s]` | Clear a player's variables. |
 
 `remove` is an alias for `rem`; `del` is an alias for `delete`.
 
@@ -138,7 +140,9 @@ If a target is omitted, the sender must be a player and the command targets that
 
 The `set` value is exactly one argument without spaces. For example, `/yov set greeting hello Steve` stores `hello` for Steve; it does not store `hello Steve` for the sender.
 
-The trailing `-s` flag suppresses feedback for `set`, `add`, `rem`, and `delete`.
+Run `/yov add coins 5 Steve` **once** on any backend in the cluster. Each invocation is a separate credit. After confirmation, `/yov check coins Steve` on any backend reads the shared balance. A choice such as `/yov set selected night Steve` follows the player across servers in the same way. For players elsewhere or offline, use the exact stored name or the Java API with a UUID. A database lookup can be ambiguous if several accounts share a name.
+
+The trailing `-s` flag hides successes and failures for `set`, `add`, `rem`, `delete` and `userclear`. A successful Bukkit command dispatch only confirms command handling. Use the API result for rewards that require confirmation.
 
 ```text
 /yov set coins 100
@@ -160,10 +164,14 @@ A nonlocal target must be known to HuskSync and have stored data for a confirmed
 | Placeholder | Result |
 | --- | --- |
 | `%yov_player_key:coins%` | The ready string value of `coins`. |
+| `%yov_rounded_player_key_2:coins%` | Two decimal places using the YOV identifier. |
+| `%yov_rounded_player_key:coins%` | Zero decimal places using the YOV identifier. |
 | `%rounded_player_key:coins%` | The numeric value rounded to zero decimal places. |
 | `%rounded_player_key_2:coins%` | The numeric value rounded to two decimal places. |
 
-Rounded placeholders use `HALF_UP`; explicit decimal places range from 0 to 10. Missing, non-numeric, or excessively large rounded results return the literal string `null`.
+The `rounded` aliases are registered only when available. If another expansion owns `rounded`, use `%yov_rounded_player_key_2:coins%`.
+
+Rounded placeholders use `HALF_UP` and explicit decimal places range from 0 to 10. Missing, non-numeric, or excessively large rounded results return the literal string `null`.
 
 Before synchronization completes, or without a player context, placeholders return `placeholders.loading-value`, which defaults to `loading`. After readiness, a missing variable returns the literal string `null`.
 
@@ -194,11 +202,11 @@ player_variables:
   greeting: "hello"
 ```
 
-Missing defaults are restored on every HuskSync load without overwriting existing values. They also appear in current-data API read results and form the starting point for offline edits. Adding a default to a read result does not itself persist that result.
+Missing defaults are restored on every HuskSync load without overwriting existing values. They also appear in offline API read results and form the starting point for offline edits. A read does not persist this backfill. Live reads on any backend reflect the owner's published map, including a deliberate clear.
 
 Explicitly deleting a default or clearing the map can remove it from a ready session. It is restored on the next load; defaults remain mandatory during loading.
 
-Defaults and incoming maps must satisfy the data limits. Invalid defaults abort startup or reload. If player data plus missing defaults exceeds a limit, synchronization fails without truncating the data. Allow enough capacity for both normal variables and required defaults.
+Incoming data and defaults must fit the configured limits. YOV rejects duplicate normalized keys, malformed sections and null values. Quote the literal string `"null"` in YAML. A mutation must also leave room for every missing default on the next load. Check existing data before adding defaults or lowering limits.
 
 ## Configuration
 
@@ -208,15 +216,16 @@ The full [config.yml](src/main/resources/config.yml) includes English comments. 
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `husksync.unload-delay-ticks` | `40` | Retain a retired session object for late-callback safety; it is no longer READY. |
+| `husksync.unload-delay-ticks` | `40` | Delay before releasing the disconnected player's YOV data after HuskSync unlocks. |
+| `husksync.initial-owner-check-ticks` | `80` | Check ownership on slow initial logins before HuskSync 4.1's SQL fallback. Set to `0` to disable. |
 | `husksync.shutdown-wait-millis` | `5000` | Grace period for accepted work during reload or storage shutdown. |
 | `husksync.offline-user-lookup-timeout-millis` | `5000` | Bound user lookup time. |
 | `husksync.offline-data-read-timeout-millis` | `5000` | Bound current-data read time. |
 | `husksync.sync-timeout-ticks` | `600` | Synchronization watchdog; `0` disables it. |
-| `husksync.disconnect-on-sync-failure` | `true` | Disconnect players whose synchronization fails. |
+| `husksync.disconnect-on-sync-failure` | `true` | Disconnect on failure. With this disabled an incomplete login can remain locked until reconnect. |
 | `husksync.sync-failure-message` | Bundled reconnect message | Message shown on that disconnection. |
 
-An accepted database write is awaited without an artificial write timeout, preventing the next queued write from overtaking it. Lookup and read timeouts do not change this rule.
+An accepted insert is awaited through confirmation or rollback. The owner check runs only while waiting for the first snapshot or new-player completion. It can stop a slow switch under lock. A fast database failure may still look like a first login to HuskSync. Monitor the HuskSync logs and maintain independent backups.
 
 ### Cross-server request channel
 
@@ -246,7 +255,7 @@ These settings are under `husksync.login-preload`.
 | `failure-message` | Bundled failure message | Message shown when the check fails. |
 | `unused-cleanup-delay-ticks` | `200` | Cleanup delay for unused preload attempts. |
 
-This check does not perform full HuskSync synchronization and cannot replace the authoritative post-join snapshot. Leave it disabled when the extra read on every backend switch is unnecessary.
+Preload performs an extra current-data check before joining. With `disconnect-on-failure` enabled, known users with no readable snapshot are refused. First-time users are allowed. Preload costs another lookup and network round trip on each switch. It cannot detect every storage fault or replace post-join synchronization.
 
 ### Placeholder loading value
 
@@ -287,7 +296,7 @@ For a remote dependency, use the [JitPack setup above](#api-dependency-jitpack).
 <dependency>
     <groupId>yov</groupId>
     <artifactId>YourOwnVariables</artifactId>
-    <version>6.0</version>
+    <version>6.1-SNAPSHOT</version>
     <scope>provided</scope>
 </dependency>
 ```
@@ -331,7 +340,7 @@ public final class PlayerDataListener implements Listener {
 }
 ```
 
-Alternatively, call `whenPlayerReady(UUID)`. For nonlocal players, use `getCurrentVariable` or `getCurrentVariables`; remote results depend on HuskSync's current-data lookup and are not a transactional owner-side read.
+Alternatively, call `whenPlayerReady(UUID)`. For nonlocal players, use `getCurrentVariable` or `getCurrentVariables`. The owning backend answers a `READ` request from its ready session. An unavailable owner, transfer, timeout or failed sync can complete the future exceptionally. Run the same YOV version on every backend before using remote reads.
 
 | Method family | Behavior |
 | --- | --- |
@@ -349,7 +358,7 @@ Alternatively, call `whenPlayerReady(UUID)`. For nonlocal players, use `getCurre
 
 ### Mutations and threading
 
-Use `setVariable`, `addVariable`, `remVariable`, `deleteVariable`, or `clearVariables`. Each supports UUID and name targets and returns `CompletableFuture<YOVOperationResult>`. Numeric methods accept BigDecimal or string amounts.
+Use `setVariable`, `addVariable`, `remVariable`, `deleteVariable`, or `clearVariables` directly on the provider. Each method supports UUID and name targets, routes the operation to the player's active session or confirmed offline profile, and returns `CompletableFuture<YOVOperationResult>`. Numeric methods accept BigDecimal or string amounts.
 
 ```java
 import java.math.BigDecimal;
@@ -378,9 +387,11 @@ A local ready mutation updates active memory and HuskSync's live data. A mutatio
 
 For a player on another backend, YOV checks HuskSync's owner markers and sends a typed `SET`, `ADD`, `REMOVE`, `DELETE`, or `CLEAR` operation. The owner rechecks its local UUID session and readiness. A variable edit does not push a full player snapshot to a live player.
 
-For a confirmed-offline player, YOV reads the latest database snapshot, checks presence and the database head around saving, confirms the inserted snapshot by ID, and invalidates the old login cache only while the player remains offline. Consecutive edits can wait asynchronously for the next timestamp second because HuskSync's default SQL schema cannot reliably order equal timestamps.
+For offline edits, YOV checks the checkout and switch markers and asks HuskSync for an online response. It compares the packed SQL history with the login cache, serializes cooperating YOV writers with an expiring UUID lease and changes only the packed YOV section. A competing writer, ambiguous timestamp, changed cache, or unexpected login can cause a refusal. An offline operation can wait for the network response window and the next SQL timestamp second.
 
-Ordering is local to one YOV process. Simultaneous offline read-modify-write operations for the same UUID from different servers do not have a distributed compare-and-set transaction: a later snapshot can overwrite an earlier change.
+Offline checks start in batches of up to 32 per tick. The SQL worker count is half the configured HuskSync connection pool size, rounded down and clamped to 1–8. Leave time for queuing when scheduling bulk work. Offline operations on one UUID are serialized within each server, including mixed UUID and name requests.
+
+HuskSync and other database writers do not participate in this lease. Their writes can race with a YOV operation. An API success for a local player confirms an in-memory update. HuskSync controls when the full snapshot reaches durable storage. Keep a separate transaction record for valuable one-time rewards.
 
 Remote request IDs are claimed in Redis and retained for the configured TTL. Repeated delivery of the same request is deduplicated, including during reload and short owner restarts while the claim remains valid. A lost result produces an unknown outcome rather than automatic re-execution.
 
@@ -388,7 +399,7 @@ A timeout or a database/login race can leave the outcome unknown. Do not automat
 
 ## Reloading and troubleshooting
 
-During `/yov reload`, new mutations are briefly rejected while accepted work drains. If it does not finish within `shutdown-wait-millis`, reload is aborted and the existing runtime resumes. Invalid configuration or defaults also prevent a successful replacement.
+During `/yov reload`, the current runtime keeps serving players while the replacement connects and subscribes to Redis in the background. New mutations can be briefly rejected while accepted operations and initial synchronizations drain. If the drain times out, the old runtime resumes. Invalid defaults or a failed Redis connection also abort the replacement.
 
 `/yov status` reports session states, read hits and failures, synchronization counts and duration, accepted/completed/rejected mutations, pending queues, and queue peaks. Counters reset on reload.
 

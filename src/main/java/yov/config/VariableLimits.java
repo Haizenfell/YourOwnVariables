@@ -2,7 +2,7 @@ package yov.config;
 
 import org.bukkit.configuration.file.FileConfiguration;
 
-import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 
@@ -48,25 +48,38 @@ public record VariableLimits(int maxVariablesPerPlayer,
                         DEFAULT_MAX_PENDING_API_CALLS_GLOBAL));
     }
 
-    public Optional<String> validateEntry(String variable, String value) {
+    public Optional<String> validateName(String variable) {
         if (variable == null || variable.isBlank()) {
             return Optional.of("Variable name cannot be empty.");
         }
-        if (value == null) {
-            return Optional.of("Variable value cannot be null.");
-        }
-
         int nameBytes = utf8Bytes(variable);
+        if (nameBytes < 0) return Optional.of("Invalid Unicode in the variable name.");
         if (nameBytes > maxVariableNameBytes) {
             return Optional.of("Variable name is too large (" + nameBytes + "/"
                     + maxVariableNameBytes + " UTF-8 bytes).");
         }
+        return Optional.empty();
+    }
+
+    public Optional<String> validateEntry(String variable, String value) {
+        Optional<String> invalid = validateName(variable);
+        if (invalid.isPresent()) return invalid;
+        if (value == null) return Optional.of("Variable value cannot be null.");
         int valueBytes = utf8Bytes(value);
+        if (valueBytes < 0) return Optional.of("Invalid Unicode in the variable value.");
         if (valueBytes > maxValueBytes) {
             return Optional.of("Variable value is too large (" + valueBytes + "/"
                     + maxValueBytes + " UTF-8 bytes).");
         }
         return Optional.empty();
+    }
+
+    // Deleting a default is allowed. Leave room for HuskSync to restore it on the next load.
+    public Optional<String> validateMutation(Map<String, String> variables, Map<String, String> defaults) {
+        if (variables.keySet().containsAll(defaults.keySet())) return validateSnapshot(variables);
+        Map<String, String> nextLoad = new LinkedHashMap<>(defaults);
+        nextLoad.putAll(variables);
+        return validateSnapshot(nextLoad).map(error -> "Including missing defaults: " + error);
     }
 
     public Optional<String> validateSnapshot(Map<String, String> variables) {
@@ -112,7 +125,15 @@ public record VariableLimits(int maxVariablesPerPlayer,
     }
 
     private static int utf8Bytes(String value) {
-        return value.getBytes(StandardCharsets.UTF_8).length;
+        long bytes = 0;
+        for (int offset = 0; offset < value.length(); ) {
+            int cp = value.codePointAt(offset);
+            offset += Character.charCount(cp);
+            if (cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE) return -1;
+            bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+            if (bytes >= Integer.MAX_VALUE) return Integer.MAX_VALUE;
+        }
+        return (int) bytes;
     }
 
     private static long jsonStringBytes(String value) {
@@ -125,7 +146,10 @@ public record VariableLimits(int maxVariablesPerPlayer,
                     || codePoint == '\f' || codePoint == '\n' || codePoint == '\r'
                     || codePoint == '\t') {
                 bytes += 2L;
-            } else if (codePoint >= 0 && codePoint <= 0x1f) {
+            } else if (codePoint <= 0x1f || codePoint == 0x2028 || codePoint == 0x2029
+                    || codePoint == '<' || codePoint == '>' || codePoint == '&'
+                    || codePoint == '=' || codePoint == 0x27) {
+                // HuskSync's Gson uses HTML-safe escaping.
                 bytes += 6L;
             } else if (codePoint <= 0x7f) {
                 bytes++;

@@ -46,7 +46,7 @@ public class YOVCommand implements TabExecutor {
             return true;
         }
 
-        String action = args.get(0).toLowerCase(Locale.ROOT);
+        String action = args.getFirst().toLowerCase(Locale.ROOT);
         switch (action) {
             case "help" -> {
                 if (args.size() != 1) return usage(sender, "/yov help");
@@ -106,9 +106,9 @@ public class YOVCommand implements TabExecutor {
             case "userclear" -> {
                 String player = args.size() == 2 ? resolvePlayer(sender, args, 1) : null;
                 if (player == null) {
-                    return usage(sender, "/yov userclear <player>");
+                    return usage(sender, "/yov userclear <player> [-s]");
                 }
-                variableService.clearPlayerVariables(player, sender);
+                variableService.clearPlayerVariables(player, sender, silent);
                 return true;
             }
             default -> {
@@ -167,7 +167,7 @@ public class YOVCommand implements TabExecutor {
         sender.sendMessage(YOVPlugin.PREFIX + "§e/yov rem <variable> <amount> [player] [-s]");
         sender.sendMessage(YOVPlugin.PREFIX + "§e/yov delete <variable> [player] [-s]");
         sender.sendMessage(YOVPlugin.PREFIX + "§e/yov check <variable> [player]");
-        sender.sendMessage(YOVPlugin.PREFIX + "§e/yov userclear <player>");
+        sender.sendMessage(YOVPlugin.PREFIX + "§e/yov userclear <player> [-s]");
         sender.sendMessage(YOVPlugin.PREFIX + "§7Console must always specify the player as the last positional argument.");
     }
 

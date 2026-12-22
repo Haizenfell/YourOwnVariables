@@ -10,8 +10,11 @@ import io.lettuce.core.SocketOptions;
 import io.lettuce.core.TimeoutOptions;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.StringCodec;
+import io.lettuce.core.output.ByteArrayOutput;
+import io.lettuce.core.output.IntegerOutput;
+import io.lettuce.core.protocol.CommandArgs;
+import io.lettuce.core.protocol.CommandType;
 import io.lettuce.core.pubsub.RedisPubSubAdapter;
-import io.lettuce.core.pubsub.StatefulRedisPubSubConnection;
 import net.william278.husksync.BukkitHuskSync;
 import net.william278.husksync.config.Settings;
 import net.william278.husksync.redis.RedisKeyType;
@@ -50,6 +53,16 @@ final class YovRedisDeltaBus implements AutoCloseable {
 
     private static final String REQUEST_MAGIC = "YOVR1";
     private static final String ACK_MAGIC = "YOVA1";
+    private static final long OFFLINE_LEASE_MILLIS = 60_000L;
+    private static final String EVICT_UNCHANGED_CACHE = """
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+            if redis.call('EXISTS', KEYS[2], KEYS[3]) > 0 then return 0 end
+            local cached = redis.call('GET', KEYS[4])
+            if cached and cached ~= ARGV[2] then return 0 end
+            if not cached and ARGV[2] ~= '' then return 0 end
+            redis.call('DEL', KEYS[4])
+            return 1
+            """;
     private static final Base64.Encoder BASE64_ENCODER = Base64.getUrlEncoder().withoutPadding();
     private static final Base64.Decoder BASE64_DECODER = Base64.getUrlDecoder();
 
@@ -62,11 +75,13 @@ final class YovRedisDeltaBus implements AutoCloseable {
     private final AtomicInteger pendingRequestCount = new AtomicInteger();
     private final Set<CompletableFuture<?>> pendingAcknowledgements =
             ConcurrentHashMap.newKeySet();
+    private final Set<CompletableFuture<?>> pendingOwnerReads = ConcurrentHashMap.newKeySet();
     private final LinkedHashMap<UUID, OwnerReceipt> ownerReceipts = new LinkedHashMap<>();
 
+    private RedisURI redisUri;
+    private ClientOptions clientOptions;
     private RedisClient client;
     private StatefulRedisConnection<String, String> commands;
-    private StatefulRedisPubSubConnection<String, String> subscriber;
     private volatile OnlineEditHandler handler;
     private String clusterId;
     private String serverName;
@@ -91,7 +106,7 @@ final class YovRedisDeltaBus implements AutoCloseable {
         this.metrics = Objects.requireNonNull(metrics, "metrics");
     }
 
-    void initialize() {
+    void configure() {
         synchronized (lifecycleLock) {
             if (initialized || closed) {
                 throw new IllegalStateException("The YOV Redis delta bus cannot be initialized.");
@@ -137,35 +152,50 @@ final class YovRedisDeltaBus implements AutoCloseable {
             acknowledgementChannel = channelPrefix + "ack";
             receiptKeyPrefix = channelPrefix + "receipt:" + encodeText(serverName) + ":";
 
-            try {
-                RedisURI redisUri = createRedisUri(settings.getRedis());
-                client = RedisClient.create();
-                client.setOptions(ClientOptions.builder()
-                        .timeoutOptions(TimeoutOptions.enabled(Duration.ofMillis(redisCommandTimeoutMillis)))
-                        .socketOptions(SocketOptions.builder()
-                                .connectTimeout(Duration.ofMillis(boundedLong(
-                                        credentials.getConnectionTimeout(), 250L, 60_000L)))
-                                .build())
-                        .autoReconnect(true)
-                        .build());
-                commands = client.connect(StringCodec.UTF8, redisUri);
-                subscriber = client.connectPubSub(StringCodec.UTF8, redisUri);
-                subscriber.addListener(new RedisPubSubAdapter<>() {
-                    @Override
-                    public void message(String channel, String message) {
-                        receive(channel, message);
-                    }
-                });
-                String pong = commands.sync().ping();
-                if (pong == null || !pong.equalsIgnoreCase("PONG")) {
-                    throw new IllegalStateException("Redis did not answer the YOV health check.");
-                }
-                initialized = true;
-            } catch (Throwable error) {
-                closeConnections();
-                throw new IllegalStateException("Could not initialize the YOV Redis delta channel.", error);
-            }
+            redisUri = createRedisUri(settings.getRedis());
+            clientOptions = ClientOptions.builder()
+                    .timeoutOptions(TimeoutOptions.enabled(Duration.ofMillis(redisCommandTimeoutMillis)))
+                    .socketOptions(SocketOptions.builder()
+                            .connectTimeout(Duration.ofMillis(boundedLong(
+                                    credentials.getConnectionTimeout(), 250L, 60_000L)))
+                            .build())
+                    .autoReconnect(true)
+                    .build();
         }
+    }
+
+    // All settings were captured on the main thread. A replacement subscribes before the
+    // old bus is drained, but cannot handle requests until ownership is handed over.
+    void connect() {
+        RedisClient connecting = RedisClient.create();
+        try {
+            connecting.setOptions(clientOptions);
+            var connection = connecting.connect(StringCodec.UTF8, redisUri);
+            var subscription = connecting.connectPubSub(StringCodec.UTF8, redisUri);
+            subscription.addListener(new RedisPubSubAdapter<>() {
+                @Override
+                public void message(String channel, String message) {
+                    if (active) receive(channel, message);
+                }
+            });
+            if (!"PONG".equalsIgnoreCase(connection.sync().ping())) {
+                throw new IllegalStateException("Redis did not answer the YOV health check.");
+            }
+            subscription.sync().subscribe(requestChannel, acknowledgementChannel);
+            synchronized (lifecycleLock) {
+                if (closed || initialized) throw new IllegalStateException("YOV Redis connection is no longer needed.");
+                client = connecting;
+                commands = connection;
+                initialized = true;
+            }
+        } catch (RuntimeException | LinkageError error) {
+            shutdownClient(connecting);
+            throw new IllegalStateException("Could not initialize the YOV Redis delta channel.", error);
+        }
+    }
+
+    boolean isConnected() {
+        return initialized && !closed;
     }
 
     void activate(OnlineEditHandler onlineEditHandler) {
@@ -175,15 +205,8 @@ final class YovRedisDeltaBus implements AutoCloseable {
                 throw new IllegalStateException("The YOV Redis delta bus cannot be activated.");
             }
             handler = onlineEditHandler;
-            acceptingInbound = false;
-            try {
-                subscriber.sync().subscribe(requestChannel, acknowledgementChannel);
-                active = true;
-                acceptingInbound = true;
-            } catch (Throwable error) {
-                handler = null;
-                throw new IllegalStateException("Could not subscribe to the YOV Redis delta channel.", error);
-            }
+            acceptingInbound = true;
+            active = true;
         }
     }
 
@@ -254,7 +277,7 @@ final class YovRedisDeltaBus implements AutoCloseable {
     }
 
     private CompletableFuture<?>[] pendingOperationsLocked() {
-        List<CompletableFuture<?>> pending = new ArrayList<>();
+        List<CompletableFuture<?>> pending = new ArrayList<>(pendingOwnerReads);
         for (PendingRequest request : pendingRequests.values()) {
             if (!request.future.isDone()) pending.add(request.future);
         }
@@ -300,33 +323,87 @@ final class YovRedisDeltaBus implements AutoCloseable {
                 checkoutKey(playerId), serverSwitchKey(playerId)));
     }
 
-    boolean evictOfflineSnapshotCacheNow(UUID playerId) {
+    private StatefulRedisConnection<String, String> offlineConnection() {
         StatefulRedisConnection<String, String> current = commands;
         if (!initialized || closed || current == null || !current.isOpen()) {
-            throw new IllegalStateException("YOV Redis cache invalidation is unavailable.");
+            throw new IllegalStateException("YOV Redis offline storage is unavailable.");
         }
-        Long evicted = current.sync().eval(
-                "if redis.call('EXISTS', KEYS[1], KEYS[2]) > 0 then return 0 end "
-                        + "redis.call('DEL', KEYS[3]); return 1",
-                ScriptOutputType.INTEGER,
-                new String[]{checkoutKey(playerId), serverSwitchKey(playerId),
-                        RedisKeyType.LATEST_SNAPSHOT.getKeyPrefix(clusterId) + ":" + playerId});
-        if (evicted == null) {
-            throw new IllegalStateException("Redis did not confirm YOV cache invalidation.");
+        return current;
+    }
+
+    private String cacheKey(UUID playerId) {
+        return RedisKeyType.LATEST_SNAPSHOT.getKeyPrefix(clusterId) + ":" + playerId;
+    }
+
+    // HuskSync's getUserData consumes the login snapshot. Read it without changing its TTL or bytes.
+    byte[] readLoginCacheNow(UUID playerId) {
+        return offlineConnection().sync().dispatch(CommandType.GET,
+                new ByteArrayOutput<>(StringCodec.UTF8),
+                new CommandArgs<>(StringCodec.UTF8).addKey(cacheKey(playerId)));
+    }
+
+    private String leaseKey(UUID playerId) {
+        return "yov:" + clusterId.toLowerCase(java.util.Locale.ROOT) + ":offline:" + playerId;
+    }
+
+    boolean editingOfflineNow(UUID playerId) {
+        return offlineConnection().sync().exists(leaseKey(playerId)) != 0;
+    }
+
+    Optional<OfflineLease> tryOfflineLease(UUID playerId) {
+        String token = UUID.randomUUID().toString();
+        String result = offlineConnection().sync().set(leaseKey(playerId), token,
+                SetArgs.Builder.nx().px(OFFLINE_LEASE_MILLIS));
+        return "OK".equals(result) ? Optional.of(new OfflineLease(playerId, token)) : Optional.empty();
+    }
+
+    final class OfflineLease implements AutoCloseable {
+        private final UUID playerId;
+        private final String token;
+
+        private OfflineLease(UUID playerId, String token) {
+            this.playerId = playerId;
+            this.token = token;
         }
-        return evicted == 1L;
+
+        boolean isHeld() {
+            return token.equals(offlineConnection().sync().get(leaseKey(playerId)));
+        }
+
+        boolean evictUnchangedCache(byte[] expected) {
+            // Use raw command arguments for the compressed snapshot on this UTF-8 connection.
+            var args = new CommandArgs<>(StringCodec.UTF8).add(EVICT_UNCHANGED_CACHE).add(4)
+                    .addKey(leaseKey(playerId)).addKey(checkoutKey(playerId))
+                    .addKey(serverSwitchKey(playerId)).addKey(cacheKey(playerId))
+                    .add(token).add(expected == null ? new byte[0] : expected);
+            Long evicted = offlineConnection().sync().dispatch(CommandType.EVAL,
+                    new IntegerOutput<>(StringCodec.UTF8), args);
+            return Long.valueOf(1L).equals(evicted);
+        }
+
+        @Override
+        public void close() {
+            try {
+                offlineConnection().sync().eval(
+                        "if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0",
+                        ScriptOutputType.INTEGER, new String[]{leaseKey(playerId)}, token);
+            } catch (RuntimeException error) {
+                plugin.getLogger().log(Level.WARNING,
+                        "Could not release the expiring YOV offline lease for " + playerId, error);
+            }
+        }
     }
 
     CompletableFuture<HuskSyncVariableStore.OfflineEditResult> request(
             String ownerServer, UUID playerId, YovDeltaOperation operation) {
         if (ownerServer == null || ownerServer.isBlank() || playerId == null || operation == null) {
             return CompletableFuture.completedFuture(HuskSyncVariableStore.OfflineEditResult.fail(
-                    "Invalid remote variable edit request."));
+                    "Invalid remote variable request."));
         }
         synchronized (lifecycleLock) {
             if (!active || closed) {
                 return CompletableFuture.completedFuture(HuskSyncVariableStore.OfflineEditResult.fail(
-                        "YOV cross-server edits are unavailable."));
+                        "YOV cross-server requests are unavailable."));
             }
         }
 
@@ -338,21 +415,21 @@ final class YovRedisDeltaBus implements AutoCloseable {
             payload = encodeRequest(request);
         } catch (RuntimeException error) {
             return CompletableFuture.completedFuture(HuskSyncVariableStore.OfflineEditResult.fail(
-                    "Variable edit request exceeds the configured Redis payload limit."));
+                    "The variable request exceeds the configured Redis payload limit."));
         }
 
         PendingRequest pending = new PendingRequest(request.signature());
         if (pendingRequestCount.incrementAndGet() > maxPendingRequestCount) {
             pendingRequestCount.decrementAndGet();
-            metrics.mutationRejected(YOVMetrics.RejectReason.BACKPRESSURE);
+            if (operation.type() != YovDeltaOperation.Type.READ) metrics.mutationRejected(YOVMetrics.RejectReason.BACKPRESSURE);
             return CompletableFuture.completedFuture(HuskSyncVariableStore.OfflineEditResult.fail(
-                    "Too many cross-server variable edits are already pending."));
+                    "Too many cross-server variable requests are already pending."));
         }
         PendingRequest collision = pendingRequests.putIfAbsent(request.requestId, pending);
         if (collision != null) {
             pendingRequestCount.decrementAndGet();
             return CompletableFuture.completedFuture(HuskSyncVariableStore.OfflineEditResult.fail(
-                    "Could not allocate a cross-server edit request."));
+                    "Could not allocate a cross-server variable request."));
         }
         pending.future.whenComplete((result, error) -> {
             if (pendingRequests.remove(request.requestId, pending)) {
@@ -360,14 +437,16 @@ final class YovRedisDeltaBus implements AutoCloseable {
             }
         });
 
+        boolean read = operation.type() == YovDeltaOperation.Type.READ;
         publish(requestChannel, payload).whenComplete((listeners, error) -> {
             if (error != null) {
-                pending.future.complete(HuskSyncVariableStore.OfflineEditResult.fail(
-                        "Could not confirm publication of the cross-server variable edit; "
-                                + "the outcome is unknown. Do not automatically retry a numeric mutation."));
+                pending.future.complete(HuskSyncVariableStore.OfflineEditResult.fail(read
+                        ? "Could not publish the cross-server read request."
+                        : "Could not confirm publication of the cross-server variable edit. "
+                                + "The outcome is unknown. Do not automatically retry a numeric mutation."));
             } else if (listeners == null || listeners < 1L) {
                 pending.future.complete(HuskSyncVariableStore.OfflineEditResult.fail(
-                        "No YOV backend is listening for cross-server edits."));
+                        "No YOV backend is listening for cross-server requests."));
             }
         });
 
@@ -376,9 +455,10 @@ final class YovRedisDeltaBus implements AutoCloseable {
             if (!pending.future.isDone() && !closed) publish(requestChannel, payload);
         });
         CompletableFuture.delayedExecutor(requestTimeoutMillis, TimeUnit.MILLISECONDS).execute(() ->
-                pending.future.complete(HuskSyncVariableStore.OfflineEditResult.fail(
-                        "Timed out waiting for the owning server to acknowledge the variable edit; "
-                                + "the outcome is unknown.")));
+                pending.future.complete(HuskSyncVariableStore.OfflineEditResult.fail(read
+                        ? "Timed out reading variables from the owning server."
+                        : "Timed out waiting for the owning server to acknowledge the variable edit. "
+                                + "The outcome is unknown.")));
         return pending.future;
     }
 
@@ -400,7 +480,11 @@ final class YovRedisDeltaBus implements AutoCloseable {
         if (request.createdAtMillis > now + requestTimeoutMillis
                 || now - request.createdAtMillis > requestMaxAgeMillis) {
             publishAcknowledgement(request, HuskSyncVariableStore.OfflineEditResult.fail(
-                    "The cross-server variable edit expired before delivery."));
+                    "The cross-server request expired before delivery."));
+            return;
+        }
+        if (request.operation.type() == YovDeltaOperation.Type.READ) {
+            receiveRead(request);
             return;
         }
 
@@ -467,20 +551,7 @@ final class YovRedisDeltaBus implements AutoCloseable {
         if (!start) return;
         OnlineEditHandler selectedHandler = handler;
         claimRequest(request).thenCompose(claim -> switch (claim) {
-                    case ACQUIRED -> readCheckout(request.playerId)
-                            .thenCompose(owner -> {
-                                if (owner.isEmpty() || !serverName.equals(owner.get())) {
-                                    return CompletableFuture.completedFuture(
-                                            HuskSyncVariableStore.OfflineEditResult.fail(
-                                                    "The target server no longer owns this player."));
-                                }
-                                if (selectedHandler == null) {
-                                    return CompletableFuture.completedFuture(
-                                            HuskSyncVariableStore.OfflineEditResult.fail(
-                                                    "The owning YOV runtime is unavailable."));
-                                }
-                                return selectedHandler.apply(request.playerId, request.operation);
-                            });
+                    case ACQUIRED -> applyOnOwner(request, selectedHandler);
                     case DUPLICATE -> CompletableFuture.completedFuture(
                             HuskSyncVariableStore.OfflineEditResult.fail(
                                     "This request was already accepted by an earlier YOV runtime; "
@@ -507,6 +578,46 @@ final class YovRedisDeltaBus implements AutoCloseable {
                         pruneReceiptsLocked(selected.completedAtMillis);
                     }
                 });
+    }
+
+    // A read has no effects to deduplicate. It must not consume mutation receipts or be
+    // answered with a cached result. Its reply is included in the live reload drain.
+    private void receiveRead(DeltaRequest request) {
+        CompletableFuture<Void> pending = new CompletableFuture<>();
+        OnlineEditHandler selectedHandler;
+        synchronized (receiptLock) {
+            if (!acceptingInbound || handler == null || closed) return;
+            if (pendingOwnerReads.size() >= maxPendingRequestCount) {
+                publishAcknowledgement(request, HuskSyncVariableStore.OfflineEditResult.fail(
+                        "The owner is already processing too many variable reads."));
+                return;
+            }
+            selectedHandler = handler;
+            pendingOwnerReads.add(pending);
+        }
+        applyOnOwner(request, selectedHandler)
+                .exceptionally(error -> HuskSyncVariableStore.OfflineEditResult.fail(
+                        "Could not read the owning player's current YOV session."))
+                .thenCompose(result -> publishAcknowledgement(request, result))
+                .whenComplete((ignored, error) -> {
+                    pending.complete(null);
+                    pendingOwnerReads.remove(pending);
+                });
+    }
+
+    private CompletableFuture<HuskSyncVariableStore.OfflineEditResult> applyOnOwner(
+            DeltaRequest request, OnlineEditHandler selectedHandler) {
+        return readNetworkState(request.playerId).thenCompose(state -> {
+            if (state.serverSwitchInProgress() || state.ownerServer().filter(serverName::equals).isEmpty()) {
+                return CompletableFuture.completedFuture(HuskSyncVariableStore.OfflineEditResult.fail(
+                        "The target server no longer owns this player or a transfer is in progress."));
+            }
+            if (selectedHandler == null) {
+                return CompletableFuture.completedFuture(HuskSyncVariableStore.OfflineEditResult.fail(
+                        "The owning YOV runtime is unavailable."));
+            }
+            return selectedHandler.apply(request.playerId, request.operation);
+        });
     }
 
     private CompletableFuture<DurableClaim> claimRequest(DeltaRequest request) {
@@ -567,9 +678,14 @@ final class YovRedisDeltaBus implements AutoCloseable {
         try {
             payload = encodeAcknowledgement(acknowledgement);
         } catch (RuntimeException tooLarge) {
-            HuskSyncVariableStore.OfflineEditResult compact = result.success()
-                    ? new HuskSyncVariableStore.OfflineEditResult(true, result.message(), Map.of())
-                    : HuskSyncVariableStore.OfflineEditResult.fail(result.message());
+            HuskSyncVariableStore.OfflineEditResult compact;
+            if (request.operation.type() == YovDeltaOperation.Type.READ) {
+                compact = HuskSyncVariableStore.OfflineEditResult.fail("The snapshot exceeds the Redis payload limit.");
+            } else {
+                compact = result.success()
+                        ? new HuskSyncVariableStore.OfflineEditResult(true, result.message(), Map.of())
+                        : HuskSyncVariableStore.OfflineEditResult.fail(result.message());
+            }
             try {
                 payload = encodeAcknowledgement(new DeltaAcknowledgement(
                         request.requestId, request.playerId, request.sourceServer, serverName, compact));
@@ -687,7 +803,7 @@ final class YovRedisDeltaBus implements AutoCloseable {
         String password = credentials.getPassword();
         if (password != null && !password.isEmpty()) {
             String user = credentials.getUser();
-            if (user == null || user.isBlank()) builder.withPassword(password);
+            if (user == null || user.isBlank()) builder.withPassword(password.toCharArray());
             else builder.withAuthentication(user, password);
         }
         return builder.build();
@@ -743,7 +859,7 @@ final class YovRedisDeltaBus implements AutoCloseable {
         String source = boundedText(decodeText(fields[4]), 128);
         String target = boundedText(decodeText(fields[5]), 128);
         YovDeltaOperation.Type type = YovDeltaOperation.Type.valueOf(fields[6]);
-        String variable = parseOptionalText(fields[7], fields[8], 256);
+        String variable = parseOptionalText(fields[7], fields[8], maxPayloadBytes);
         String operand = parseOptionalText(fields[9], fields[10], maxPayloadBytes);
         return new DeltaRequest(requestId, playerId, createdAt, source, target,
                 new YovDeltaOperation(type, variable, operand));
@@ -783,12 +899,12 @@ final class YovRedisDeltaBus implements AutoCloseable {
         boolean success = parseFlag(fields[5]);
         String detail = parseOptionalText(fields[6], fields[7], maxPayloadBytes);
         int count = Integer.parseInt(fields[8]);
-        if (count < 0 || count > 4096 || fields.length != 9 + count * 2) {
+        if (count < 0 || fields.length != 9L + count * 2L) {
             throw new IllegalArgumentException("Invalid acknowledgement map size.");
         }
         Map<String, String> variables = new LinkedHashMap<>();
         for (int index = 0; index < count; index++) {
-            String key = boundedText(decodeText(fields[9 + index * 2]), 256);
+            String key = boundedText(decodeText(fields[9 + index * 2]), maxPayloadBytes);
             String value = decodeText(fields[10 + index * 2]);
             variables.put(key, value);
         }
@@ -860,9 +976,10 @@ final class YovRedisDeltaBus implements AutoCloseable {
         HuskSyncVariableStore.OfflineEditResult failure =
                 HuskSyncVariableStore.OfflineEditResult.fail(
                         "YOV storage closed before the cross-server edit was confirmed; "
-                                + "the outcome is unknown. Do not automatically retry a numeric mutation.");
+                                + "The outcome is unknown. Do not automatically retry a numeric mutation.");
         for (PendingRequest pending : pendingRequests.values()) pending.future.complete(failure);
         pendingRequests.clear();
+        pendingOwnerReads.clear();
         pendingAcknowledgements.clear();
         synchronized (receiptLock) {
             for (OwnerReceipt receipt : ownerReceipts.values()) receipt.future.complete(failure);
@@ -873,41 +990,24 @@ final class YovRedisDeltaBus implements AutoCloseable {
     }
 
     private void closeConnections() {
-        StatefulRedisPubSubConnection<String, String> currentSubscriber = subscriber;
-        subscriber = null;
-        if (currentSubscriber != null) {
-            try {
-                if (currentSubscriber.isOpen()) {
-                    currentSubscriber.sync().unsubscribe(requestChannel, acknowledgementChannel);
-                }
-            } catch (Throwable ignored) {
-            }
-            try {
-                currentSubscriber.close();
-            } catch (Throwable ignored) {
-            }
-        }
-
-        StatefulRedisConnection<String, String> currentCommands = commands;
-        commands = null;
-        if (currentCommands != null) {
-            try {
-                currentCommands.close();
-            } catch (Throwable ignored) {
-            }
-        }
-
-        RedisClient currentClient = client;
-        client = null;
-        if (currentClient != null) {
-            try {
-                currentClient.shutdown();
-            } catch (Throwable error) {
-                plugin.getLogger().log(Level.FINE,
-                        "Failed to completely close the YOV Redis delta client.", error);
-            }
-        }
         initialized = false;
+        commands = null;
+        RedisClient current = client;
+        client = null;
+        if (current != null) shutdownClient(current);
+    }
+
+    private void shutdownClient(RedisClient current) {
+        // Closing the client also closes its pub/sub connection. Waiting for UNSUBSCRIBE on
+        // the tick thread stalls reload when Redis is slow or disconnected.
+        try {
+            current.shutdownAsync(0, 2, TimeUnit.SECONDS).exceptionally(error -> {
+                plugin.getLogger().log(Level.FINE, "Failed to close the YOV Redis client.", error);
+                return null;
+            });
+        } catch (RuntimeException error) {
+            plugin.getLogger().log(Level.FINE, "Failed to close the YOV Redis client.", error);
+        }
     }
 
     private record RequestSignature(UUID playerId, String sourceServer, String targetServer,

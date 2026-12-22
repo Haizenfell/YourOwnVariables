@@ -14,7 +14,7 @@ import yov.YOVPlugin;
 import yov.config.VariableLimits;
 import yov.metrics.YOVMetrics;
 
-import java.time.OffsetDateTime;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -28,6 +28,9 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -48,6 +51,8 @@ public class HuskSyncVariableStore {
         }
     }
 
+    public record CurrentSnapshot(Map<String, String> variables, boolean online) {}
+
     private final YOVPlugin plugin;
     private final VariableLimits limits;
     private final YOVMetrics metrics;
@@ -61,6 +66,8 @@ public class HuskSyncVariableStore {
     private int pendingOfflineCount;
     private CompletableFuture<Void> offlineEditReservationTail = CompletableFuture.completedFuture(null);
 
+    private volatile ExecutorService storageWorkers;
+    private volatile OnlineSnapshotQueries onlineQueries;
     private volatile BukkitHuskSync huskSync;
     private volatile BukkitHuskSyncAPI api;
     private volatile Identifier identifier;
@@ -85,6 +92,18 @@ public class HuskSyncVariableStore {
     }
 
     public boolean connect() {
+        if (!prepare()) return false;
+        try {
+            connectRedis();
+            return true;
+        } catch (RuntimeException | LinkageError error) {
+            close();
+            plugin.getLogger().log(Level.SEVERE, "Could not connect YOV to Redis.", error);
+            return false;
+        }
+    }
+
+    public boolean prepare() {
         Plugin installed = Bukkit.getPluginManager().getPlugin("HuskSync");
         if (!(installed instanceof BukkitHuskSync bukkitHuskSync) || !installed.isEnabled()) {
             huskSync = null;
@@ -113,13 +132,23 @@ public class HuskSyncVariableStore {
 
             YovRedisDeltaBus connectedDeltaBus = new YovRedisDeltaBus(
                     plugin, bukkitHuskSync, metrics);
-            connectedDeltaBus.initialize();
+            connectedDeltaBus.configure();
 
+            // HuskSync's async wrappers schedule one Bukkit task per blocking lookup.
+            // Keep capacity in the shared SQL pool for normal joins and saves during bulk edits.
+            int poolSize = bukkitHuskSync.getSettings().getDatabase().getConnectionPool().getMaximumPoolSize();
+            int concurrency = Math.clamp(poolSize / 2, 1, 8);
+            int capacity = Math.toIntExact(Math.min(Integer.MAX_VALUE,
+                    (long) limits.maxPendingApiCallsGlobal() + limits.maxPendingOfflineGlobal()));
+            storageWorkers = new ThreadPoolExecutor(concurrency, concurrency, 0L, TimeUnit.MILLISECONDS,
+                    new LinkedBlockingQueue<>(capacity),
+                    Thread.ofVirtual().name("YOV storage-", 0L).factory());
+            onlineQueries = new OnlineSnapshotQueries(plugin, bukkitHuskSync);
             huskSync = bukkitHuskSync;
             api = connectedApi;
             identifier = connectedIdentifier;
             deltaBus = connectedDeltaBus;
-            acceptingOfflineEdits = true;
+            acceptingOfflineEdits = false;
             closed = false;
             return true;
         } catch (Exception | LinkageError error) {
@@ -133,6 +162,16 @@ public class HuskSyncVariableStore {
             plugin.getLogger().log(Level.SEVERE,
                     "Failed to connect YOV storage and its delta channel to HuskSync.", error);
             return false;
+        }
+    }
+
+    public void connectRedis() {
+        YovRedisDeltaBus prepared = deltaBus;
+        if (prepared == null || closed) throw new IllegalStateException("YOV storage was closed.");
+        prepared.connect();
+        synchronized (lifecycleLock) {
+            if (closed || prepared != deltaBus) throw new IllegalStateException("YOV storage was closed.");
+            acceptingOfflineEdits = true;
         }
     }
 
@@ -229,6 +268,9 @@ public class HuskSyncVariableStore {
             if (currentBus != null) currentBus.beginDrain();
             pending = closeWaiters();
         }
+        // A disabled plugin cannot run any more Bukkit tasks. Do not block the main thread
+        // waiting for an online check which can no longer start.
+        if (onlineQueries != null) onlineQueries.close();
         boolean drained = true;
         if (pending.length > 0) {
             long waitMillis = shutdownWaitMillis;
@@ -254,7 +296,25 @@ public class HuskSyncVariableStore {
         return drained;
     }
 
+    private <T> CompletableFuture<T> supplyStorage(Supplier<T> operation) {
+        ExecutorService workers = storageWorkers;
+        if (closed || workers == null) {
+            return CompletableFuture.failedFuture(new IllegalStateException("YOV storage is closed."));
+        }
+        try {
+            return CompletableFuture.supplyAsync(operation, workers);
+        } catch (java.util.concurrent.RejectedExecutionException error) {
+            return CompletableFuture.failedFuture(error);
+        }
+    }
+
     private void releaseResources() {
+        OnlineSnapshotQueries queries = onlineQueries;
+        onlineQueries = null;
+        if (queries != null) queries.close();
+        ExecutorService workers = storageWorkers;
+        storageWorkers = null;
+        if (workers != null) workers.shutdown();
         for (CompletableFuture<OfflineEditResult> operation : pendingOfflineEdits) {
             operation.complete(OfflineEditResult.fail(
                     "YOV storage closed before the edit was confirmed; the outcome is unknown. "
@@ -275,8 +335,9 @@ public class HuskSyncVariableStore {
 
     public boolean isReady() {
         BukkitHuskSync connectedHuskSync = huskSync;
+        YovRedisDeltaBus bus = deltaBus;
         return !closed && connectedHuskSync != null && connectedHuskSync.isEnabled()
-                && api != null && identifier != null && deltaBus != null;
+                && api != null && identifier != null && bus != null && bus.isConnected();
     }
 
     public BukkitHuskSyncAPI api() {
@@ -287,11 +348,48 @@ public class HuskSyncVariableStore {
         return identifier;
     }
 
+    public CompletableFuture<Boolean> ownsCheckout(UUID playerId) {
+        BukkitHuskSync backend = huskSync;
+        YovRedisDeltaBus bus = deltaBus;
+        if (closed || backend == null || bus == null) return CompletableFuture.completedFuture(false);
+        String server = backend.getServerName();
+        return bus.readCheckout(playerId).thenApply(owner -> owner.filter(server::equals).isPresent());
+    }
+
     public void unlockPlayer(UUID playerId) {
         BukkitHuskSync currentHuskSync = huskSync;
         if (currentHuskSync != null && playerId != null) {
             currentHuskSync.unlockPlayer(playerId);
         }
+    }
+
+    void scheduleCleanup(UUID playerId, long delayTicks) {
+        BukkitHuskSync backend = huskSync;
+        Identifier key = identifier;
+        if (backend == null || key == null) return;
+        Map<Identifier, Data> data = backend.getPlayerCustomDataStore().get(playerId);
+        if (data == null || !(data.get(key) instanceof YovVariablesData expected)) return;
+        // The Bukkit scheduler can retain its last executed task until a new one is submitted.
+        // The live custom-data map itself keeps the value alive for as long as it is needed.
+        var original = new WeakReference<>(expected);
+        Bukkit.getScheduler().runTaskLater(plugin,
+                () -> cleanupAfterSave(backend, playerId, key, original, 60), delayTicks);
+    }
+
+    private void cleanupAfterSave(BukkitHuskSync backend, UUID playerId, Identifier key,
+                                  WeakReference<YovVariablesData> original, int retries) {
+        if (!backend.isEnabled() || original.refersTo(null) || Bukkit.getPlayer(playerId) != null) return;
+        // LOCKSTEP unlocks after saving. Never drop a value from a new session or another plugin.
+        if (backend.isLocked(playerId)) {
+            if (retries > 0) Bukkit.getScheduler().runTaskLater(plugin,
+                    () -> cleanupAfterSave(backend, playerId, key, original, retries - 1), 20L);
+            return;
+        }
+        backend.getPlayerCustomDataStore().computeIfPresent(playerId, (id, data) -> {
+            if (!(data.get(key) instanceof YovVariablesData current) || !original.refersTo(current)) return data;
+            data.remove(key);
+            return data.isEmpty() ? null : data;
+        });
     }
 
     public Map<String, String> readVariables(DataHolder holder) {
@@ -351,74 +449,117 @@ public class HuskSyncVariableStore {
     }
 
     public CompletableFuture<Map<String, String>> pullCurrentStrict(String playerName) {
-        if (!isReady()) {
-            return CompletableFuture.failedFuture(new IllegalStateException("HuskSync is not ready."));
-        }
+        return currentSnapshot(playerName).thenApply(CurrentSnapshot::variables);
+    }
+
+    public CompletableFuture<CurrentSnapshot> currentSnapshot(String playerName) {
+        if (!isReady()) return CompletableFuture.failedFuture(new IllegalStateException("HuskSync is not ready."));
         if (playerName == null || playerName.isBlank()) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Player name must not be blank."));
         }
 
-        BukkitHuskSyncAPI currentApi = api;
-        Identifier currentIdentifier = identifier;
-        long lookupTimeoutMillis = userLookupTimeoutMillis();
-        long dataReadTimeoutMillis = dataReadTimeoutMillis();
+        BukkitHuskSync backend = huskSync;
         return awaitOfflineEditReservations()
-                .thenCompose(ignored -> currentApi.getUser(playerName)
-                        .orTimeout(lookupTimeoutMillis, TimeUnit.MILLISECONDS))
-                .thenCompose(optionalUser -> optionalUser
-                        .map(user -> awaitQueue(offlineEditQueues, user.getUuid())
-                                .thenCompose(ignored -> currentApi.getCurrentData(user)
-                                        .orTimeout(dataReadTimeoutMillis, TimeUnit.MILLISECONDS))
-                                .thenApply(snapshot -> readOptionalSnapshot(snapshot, currentIdentifier)))
-                        .orElseGet(() -> CompletableFuture.failedFuture(
-                                new IllegalArgumentException(
-                                        "Player '" + playerName + "' was not found in HuskSync."))));
+                .thenCompose(ignored -> supplyStorage(() -> backend.getDatabase().getUserByName(playerName))
+                        .orTimeout(userLookupTimeoutMillis, TimeUnit.MILLISECONDS))
+                .thenCompose(found -> {
+                    User user = found.orElseThrow(() -> new IllegalArgumentException(
+                            "Player '" + playerName + "' was not found in HuskSync."));
+                    requireExactName(user, playerName);
+                    return awaitQueue(offlineEditQueues, user.getUuid()).thenCompose(ignored -> readCurrent(user));
+                });
     }
 
     public CompletableFuture<Map<String, String>> pullCurrentStrict(UUID playerId) {
-        if (!isReady()) {
-            return CompletableFuture.failedFuture(new IllegalStateException("HuskSync is not ready."));
-        }
-        if (playerId == null) {
-            return CompletableFuture.failedFuture(new IllegalArgumentException("Player UUID must not be null."));
-        }
+        return currentSnapshot(playerId).thenApply(CurrentSnapshot::variables);
+    }
 
-        BukkitHuskSyncAPI currentApi = api;
-        Identifier currentIdentifier = identifier;
-        long lookupTimeoutMillis = userLookupTimeoutMillis();
-        long dataReadTimeoutMillis = dataReadTimeoutMillis();
-        return awaitOfflineEditReservations()
-                .thenCompose(ignored -> awaitQueue(offlineEditQueues, playerId))
-                .thenCompose(ignored -> currentApi.getUser(playerId)
-                        .orTimeout(lookupTimeoutMillis, TimeUnit.MILLISECONDS))
-                .thenCompose(optionalUser -> optionalUser
-                        .map(user -> currentApi.getCurrentData(user)
-                                .orTimeout(dataReadTimeoutMillis, TimeUnit.MILLISECONDS)
-                                .thenApply(snapshot -> readOptionalSnapshot(snapshot, currentIdentifier)))
-                        .orElseGet(() -> CompletableFuture.failedFuture(
-                                new IllegalArgumentException(
-                                        "Player '" + playerId + "' was not found in HuskSync."))));
+    public CompletableFuture<CurrentSnapshot> currentSnapshot(UUID playerId) {
+        return pullById(playerId, false);
     }
 
     public CompletableFuture<Map<String, String>> pullCurrentStrict(UUID playerId, String playerName) {
-        if (!isReady()) {
-            return CompletableFuture.failedFuture(new IllegalStateException("HuskSync is not ready."));
-        }
+        return pullById(playerId, true).thenApply(CurrentSnapshot::variables);
+    }
+
+    private CompletableFuture<CurrentSnapshot> pullById(UUID playerId, boolean allowNewPlayer) {
+        if (!isReady()) return CompletableFuture.failedFuture(new IllegalStateException("HuskSync is not ready."));
         if (playerId == null) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Player UUID must not be null."));
         }
 
-        BukkitHuskSyncAPI currentApi = api;
-        Identifier currentIdentifier = identifier;
-        long lookupTimeoutMillis = userLookupTimeoutMillis();
-        long dataReadTimeoutMillis = dataReadTimeoutMillis();
+        BukkitHuskSync backend = huskSync;
         return awaitOfflineEditReservations()
                 .thenCompose(ignored -> awaitQueue(offlineEditQueues, playerId))
-                .thenCompose(ignored -> pullCurrentStrict(
-                        currentApi, currentIdentifier,
-                        currentApi.getUser(playerId)
-                                .orTimeout(lookupTimeoutMillis, TimeUnit.MILLISECONDS),
-                        dataReadTimeoutMillis));
+                .thenCompose(ignored -> supplyStorage(() -> backend.getDatabase().getUser(playerId))
+                        .orTimeout(userLookupTimeoutMillis, TimeUnit.MILLISECONDS))
+                .thenCompose(found -> {
+                    if (found.isPresent()) return readCurrent(found.get());
+                    if (allowNewPlayer) return CompletableFuture.completedFuture(new CurrentSnapshot(Map.of(), false));
+                    return CompletableFuture.failedFuture(new IllegalArgumentException(
+                            "Player '" + playerId + "' was not found in HuskSync."));
+                });
+    }
+
+    private static void requireExactName(User user, String name) {
+        if (!name.equals(user.getName())) {
+            throw new OfflineSnapshot.Conflict(
+                    "HuskSync returned a different player name. Use the exact spelling or the UUID.");
+        }
+    }
+
+    private CompletableFuture<Optional<DataSnapshot.Packed>> queryOnline(User user) {
+        OnlineSnapshotQueries queries = onlineQueries;
+        if (queries == null) return CompletableFuture.failedFuture(new IllegalStateException("YOV storage is closed."));
+        return queries.submit(user, dataReadTimeoutMillis);
+    }
+
+    private CompletableFuture<CurrentSnapshot> readCurrent(User user) {
+        BukkitHuskSync backend = huskSync;
+        YovRedisDeltaBus bus = deltaBus;
+        Identifier key = identifier;
+        if (closed || backend == null || bus == null || key == null) {
+            return CompletableFuture.failedFuture(new IllegalStateException("YOV storage is closed."));
+        }
+        UUID id = user.getUuid();
+        return bus.readNetworkState(id).thenCompose(before -> {
+            if (before.serverSwitchInProgress()) {
+                throw new OfflineSnapshot.Conflict("Player is switching servers. Try again after login.");
+            }
+            if (before.ownerServer().isPresent()) {
+                // A full HuskSync snapshot can be taken from a locked player before YOV is ready.
+                // Ask the owner for its published variables, including an intentional empty map.
+                return bus.request(before.ownerServer().get(), id, YovDeltaOperation.read()).thenCompose(reply -> {
+                    if (!reply.success()) throw new OfflineSnapshot.Conflict(reply.message());
+                    return bus.readNetworkState(id).thenApply(after -> {
+                        if (!before.equals(after)) {
+                            throw new OfflineSnapshot.Conflict("Player ownership changed during the read.");
+                        }
+                        return new CurrentSnapshot(normalize(reply.variables()), true);
+                    });
+                });
+            }
+            return queryOnline(user).thenCompose(reply -> {
+                if (reply.isPresent()) {
+                    throw new OfflineSnapshot.Conflict("Online player has no verified HuskSync owner.");
+                }
+                return supplyStorage(() -> {
+                    OfflineSnapshot head = readStableOffline(backend, bus, user);
+                    return new CurrentSnapshot(normalize(PackedVariables.read(backend, head.data(), key)), false);
+                });
+            });
+        }).orTimeout(dataReadTimeoutMillis, TimeUnit.MILLISECONDS);
+    }
+
+    private OfflineSnapshot readStableOffline(BukkitHuskSync backend, YovRedisDeltaBus bus, User user) {
+        UUID id = user.getUuid();
+        if (bus.editingOfflineNow(id)) throw new OfflineSnapshot.Conflict("An offline edit is in progress.");
+        OfflineSnapshot head = OfflineSnapshot.read(backend, bus, user);
+        var state = bus.readNetworkStateNow(id);
+        if (state.ownerServer().isPresent() || state.serverSwitchInProgress() || bus.editingOfflineNow(id)) {
+            throw new OfflineSnapshot.Conflict("Player connected or another server began editing this player.");
+        }
+        return head;
     }
 
     public CompletableFuture<OfflineEditResult> editOffline(String playerName,
@@ -435,15 +576,13 @@ public class HuskSyncVariableStore {
             OfflineEditPermit permit = reserveGlobalOfflinePermit();
             if (permit == null) return globalBackpressureFailure();
             String requestedName = playerName;
-            BukkitHuskSyncAPI currentApi = api;
             BukkitHuskSync currentHuskSync = huskSync;
             Identifier currentIdentifier = identifier;
-            long lookupTimeoutMillis = userLookupTimeoutMillis();
-            long dataReadTimeoutMillis = dataReadTimeoutMillis();
             return trackOfflineEdit(reserveNameEdit(
-                    () -> currentApi.getUser(playerName)
-                            .orTimeout(lookupTimeoutMillis, TimeUnit.MILLISECONDS),
+                    () -> supplyStorage(() -> currentHuskSync.getDatabase().getUserByName(playerName))
+                            .orTimeout(userLookupTimeoutMillis, TimeUnit.MILLISECONDS),
                     user -> {
+                        requireExactName(user, requestedName);
                         if (!reservePlayerOfflinePermit(permit, user.getUuid())) {
                             return playerBackpressureFailure(user.getUuid());
                         }
@@ -451,15 +590,11 @@ public class HuskSyncVariableStore {
                                 offlineEditQueues,
                                 user.getUuid(),
                                 () -> editCurrentData(
-                                        user, currentApi, currentHuskSync, currentIdentifier,
-                                        dataReadTimeoutMillis, operation, editor));
+                                        user, currentHuskSync, currentIdentifier,
+                                        operation, editor));
                     },
                     "Player '" + requestedName + "' was not found in HuskSync.")
-                    .exceptionally(error -> {
-                        plugin.getLogger().log(Level.WARNING,
-                                "Failed to edit HuskSync data for " + requestedName + ".", error);
-                        return OfflineEditResult.fail("Failed to edit HuskSync data. See console.");
-                    }), permit);
+                    .exceptionally(error -> offlineFailure(requestedName, error)), permit);
         }
     }
 
@@ -476,29 +611,18 @@ public class HuskSyncVariableStore {
             }
             OfflineEditPermit permit = reserveGlobalOfflinePermit();
             if (permit == null) return globalBackpressureFailure();
-            if (!reservePlayerOfflinePermit(permit, playerId)) {
-                releaseOfflinePermit(permit);
-                return playerBackpressureFailure(playerId);
-            }
-            BukkitHuskSyncAPI currentApi = api;
             BukkitHuskSync currentHuskSync = huskSync;
             Identifier currentIdentifier = identifier;
-            long lookupTimeoutMillis = userLookupTimeoutMillis();
-            long dataReadTimeoutMillis = dataReadTimeoutMillis();
-            return trackOfflineEdit(reserveUuidEdit(playerId, () ->
-                    currentApi.getUser(playerId)
-                            .orTimeout(lookupTimeoutMillis, TimeUnit.MILLISECONDS)
+            return trackOfflineEdit(reserveUuidEdit(permit, playerId, () ->
+                    supplyStorage(() -> currentHuskSync.getDatabase().getUser(playerId))
+                            .orTimeout(userLookupTimeoutMillis, TimeUnit.MILLISECONDS)
                             .thenCompose(optionalUser -> optionalUser
                                     .map(user -> editCurrentData(
-                                            user, currentApi, currentHuskSync, currentIdentifier,
-                                            dataReadTimeoutMillis, operation, editor))
+                                            user, currentHuskSync, currentIdentifier,
+                                            operation, editor))
                                     .orElseGet(() -> CompletableFuture.completedFuture(OfflineEditResult.fail(
                                             "Player '" + playerId + "' was not found in HuskSync.")))))
-                    .exceptionally(error -> {
-                        plugin.getLogger().log(Level.WARNING,
-                                "Failed to edit HuskSync data for " + playerId + ".", error);
-                        return OfflineEditResult.fail("Failed to edit HuskSync data. See console.");
-                    }), permit);
+                    .exceptionally(error -> offlineFailure(playerId, error)), permit);
         }
     }
 
@@ -564,13 +688,18 @@ public class HuskSyncVariableStore {
     }
 
     private CompletableFuture<OfflineEditResult> reserveUuidEdit(
-            UUID playerId, Supplier<CompletableFuture<OfflineEditResult>> operationSupplier) {
+            OfflineEditPermit permit, UUID playerId, Supplier<CompletableFuture<OfflineEditResult>> operationSupplier) {
         CompletableFuture<OfflineEditResult> exposed = new CompletableFuture<>();
         CompletableFuture<Void> previous = normalized(offlineEditReservationTail);
         CompletableFuture<Void> reservation = previous.thenRun(() -> {
             if (closed) {
                 exposed.complete(OfflineEditResult.fail(
                         "YOV storage was closed before the edit started."));
+                return;
+            }
+            // Reserve in submission order, including earlier requests still resolving a name.
+            if (!reservePlayerOfflinePermit(permit, playerId)) {
+                pipe(playerBackpressureFailure(playerId), exposed);
                 return;
             }
             pipe(enqueueOfflineEdit(offlineEditQueues, playerId, operationSupplier), exposed);
@@ -675,15 +804,14 @@ public class HuskSyncVariableStore {
                 : tail.handle((result, error) -> null);
     }
 
-    private CompletableFuture<Map<String, String>> pullCurrentStrict(
-            BukkitHuskSyncAPI currentApi, Identifier currentIdentifier,
-            CompletableFuture<Optional<User>> userFuture,
-            long dataReadTimeoutMillis) {
-        return userFuture.thenCompose(optionalUser -> optionalUser
-                .map(user -> currentApi.getCurrentData(user)
-                        .orTimeout(dataReadTimeoutMillis, TimeUnit.MILLISECONDS)
-                        .thenApply(snapshot -> readOptionalSnapshot(snapshot, currentIdentifier)))
-                .orElseGet(() -> CompletableFuture.completedFuture(Collections.emptyMap())));
+    private OfflineEditResult offlineFailure(Object player, Throwable error) {
+        Throwable cause = error;
+        while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        if (cause instanceof OfflineSnapshot.Conflict) return OfflineEditResult.fail(cause.getMessage());
+        plugin.getLogger().log(Level.WARNING, "Failed to edit HuskSync data for " + player + ".", error);
+        return OfflineEditResult.fail("Failed to edit HuskSync data. See console.");
     }
 
     private <K> CompletableFuture<OfflineEditResult> enqueueOfflineEdit(
@@ -704,261 +832,121 @@ public class HuskSyncVariableStore {
     }
 
     private CompletableFuture<OfflineEditResult> editCurrentData(
-            User user, BukkitHuskSyncAPI currentApi, BukkitHuskSync currentHuskSync,
-            Identifier currentIdentifier, long dataReadTimeoutMillis,
-            YovDeltaOperation operation,
+            User user, BukkitHuskSync backend, Identifier key, YovDeltaOperation operation,
             Function<Map<String, String>, OfflineEditResult> editor) {
-        if (closed) {
-            return CompletableFuture.completedFuture(
-                    OfflineEditResult.fail("YOV storage was closed before the edit started."));
+        YovRedisDeltaBus bus = deltaBus;
+        if (closed || bus == null) {
+            return CompletableFuture.completedFuture(OfflineEditResult.fail("YOV storage is unavailable."));
         }
-        YovRedisDeltaBus currentBus = deltaBus;
-        if (currentBus == null) {
-            return CompletableFuture.completedFuture(
-                    OfflineEditResult.fail("YOV cross-server edit routing is unavailable."));
-        }
-
-        return currentBus.readNetworkState(user.getUuid()).thenCompose(state -> {
+        return bus.readNetworkState(user.getUuid()).thenCompose(state -> {
             if (state.ownerServer().isPresent()) {
-                return currentBus.request(
-                        state.ownerServer().get(), user.getUuid(), operation);
+                return bus.request(state.ownerServer().get(), user.getUuid(), operation);
             }
-            if (state.serverSwitchInProgress()) {
-                return CompletableFuture.completedFuture(serverSwitchFailure());
-            }
-            return readLatestDatabaseSnapshot(currentHuskSync, currentApi, user, dataReadTimeoutMillis)
-                    .thenCompose(optionalSnapshot -> editConfirmedOffline(
-                            user, currentApi, currentHuskSync, currentIdentifier,
-                            operation, editor, optionalSnapshot, 0));
-        });
-    }
+            if (state.serverSwitchInProgress()) return CompletableFuture.completedFuture(serverSwitchFailure());
 
-    private CompletableFuture<Optional<DataSnapshot.Unpacked>> readLatestDatabaseSnapshot(
-            BukkitHuskSync currentHuskSync, BukkitHuskSyncAPI currentApi,
-            User user, long dataReadTimeoutMillis) {
-        return currentHuskSync.supplyAsync(() -> currentHuskSync.getDatabase()
-                        .getLatestSnapshot(user)
-                        .map(currentApi::unpackSnapshot))
-                .orTimeout(dataReadTimeoutMillis, TimeUnit.MILLISECONDS);
-    }
-
-    private CompletableFuture<OfflineEditResult> editConfirmedOffline(
-            User user, BukkitHuskSyncAPI currentApi, BukkitHuskSync currentHuskSync,
-            Identifier currentIdentifier, YovDeltaOperation operation,
-            Function<Map<String, String>, OfflineEditResult> editor,
-            Optional<DataSnapshot.Unpacked> optionalSnapshot,
-            int timestampWaits) {
-        if (closed) {
-            return CompletableFuture.completedFuture(
-                    OfflineEditResult.fail("YOV storage was closed before the edit completed."));
-        }
-        YovRedisDeltaBus currentBus = deltaBus;
-        if (currentBus == null) {
-            return CompletableFuture.completedFuture(
-                    OfflineEditResult.fail("YOV cross-server edit routing is unavailable."));
-        }
-
-        return currentBus.readNetworkState(user.getUuid()).thenCompose(state -> {
-            if (state.ownerServer().isPresent()) {
-                return currentBus.request(
-                        state.ownerServer().get(), user.getUuid(), operation);
-            }
-            if (state.serverSwitchInProgress()) {
-                return CompletableFuture.completedFuture(serverSwitchFailure());
-            }
-            if (optionalSnapshot.isEmpty()) {
-                return CompletableFuture.completedFuture(OfflineEditResult.fail(
-                        "Player '" + user.getName() + "' has no HuskSync data."));
-            }
-
-            DataSnapshot.Unpacked snapshot = optionalSnapshot.get();
-            long waitMillis = (snapshot.getTimestamp().toEpochSecond() + 1L) * 1000L
-                    - System.currentTimeMillis();
-            if (waitMillis > 0L) {
-                if (waitMillis > 5000L || timestampWaits >= 2) {
+            // A missing checkout alone does not establish that the player is offline.
+            return queryOnline(user).thenCompose(online -> {
+                if (online.isPresent()) {
                     return CompletableFuture.completedFuture(OfflineEditResult.fail(
-                            "The snapshot timestamp is ahead of the local clock or player "
-                                    + "data keeps changing; the edit was not applied. Retry later."));
+                            "Player is online without a verified owner. No offline edit was made."));
                 }
-                return CompletableFuture.runAsync(() -> { },
-                                CompletableFuture.delayedExecutor(waitMillis, TimeUnit.MILLISECONDS))
-                        .thenCompose(ignored -> readLatestDatabaseSnapshot(
-                                currentHuskSync, currentApi, user, dataReadTimeoutMillis))
-                        .thenCompose(latest -> editConfirmedOffline(
-                                user, currentApi, currentHuskSync, currentIdentifier,
-                                operation, editor, latest, timestampWaits + 1));
-            }
-            Map<String, String> variables = new LinkedHashMap<>(
-                    readVariables(snapshot, currentIdentifier));
-            OfflineEditResult result = editor.apply(variables);
-            if (!result.success()) return CompletableFuture.completedFuture(result);
-
-            Map<Identifier, Data> copiedData = new HashMap<>(snapshot.getData());
-            copiedData.put(currentIdentifier, new YovVariablesData(normalize(variables)));
-            DataSnapshot.Packed updatedSnapshot = currentApi.snapshotBuilder()
-                    .timestamp(OffsetDateTime.now())
-                    .saveCause(DataSnapshot.SaveCause.API)
-                    .data(copiedData)
-                    .buildAndPack();
-
-            return saveOfflineSnapshot(
-                    currentHuskSync, user, snapshot.getId(), updatedSnapshot)
-                    .thenCompose(outcome -> {
-                        if (outcome.ownerServer() != null) {
-                            return currentBus.request(
-                                    outcome.ownerServer(), user.getUuid(), operation);
-                        }
-                        if (!outcome.saved()) {
-                            return CompletableFuture.completedFuture(
-                                    OfflineEditResult.fail(outcome.failureMessage()));
-                        }
-                        return CompletableFuture.completedFuture(new OfflineEditResult(
-                                true, result.message(), variables));
-                    });
+                return prepareOfflineEdit(backend, bus, user, key, editor, 0);
+            });
         });
     }
 
-    private long userLookupTimeoutMillis() {
-        return userLookupTimeoutMillis;
-    }
-
-    private long dataReadTimeoutMillis() {
-        return dataReadTimeoutMillis;
-    }
-
-    private CompletableFuture<OfflineSaveOutcome> saveOfflineSnapshot(
-            BukkitHuskSync currentHuskSync, User user, UUID baseSnapshotId,
-            DataSnapshot.Packed snapshot) {
-        return currentHuskSync.supplyAsync(() -> {
-            if (closed) return OfflineSaveOutcome.failure("YOV storage is closed.");
-            YovRedisDeltaBus currentBus = deltaBus;
-            if (currentBus == null) {
-                return OfflineSaveOutcome.failure("YOV Redis checkout reader is unavailable.");
-            }
-
-            YovRedisDeltaBus.PlayerNetworkState stateBeforeSave =
-                    currentBus.readNetworkStateNow(user.getUuid());
-            if (stateBeforeSave.ownerServer().isPresent()) {
-                return OfflineSaveOutcome.checkedOut(stateBeforeSave.ownerServer().get());
-            }
-            if (stateBeforeSave.serverSwitchInProgress()) {
-                return OfflineSaveOutcome.failure(serverSwitchFailure().message());
-            }
-
-            Optional<DataSnapshot.Packed> latestSnapshot =
-                    currentHuskSync.getDatabase().getLatestSnapshot(user);
-            if (latestSnapshot.isEmpty()
-                    || !latestSnapshot.get().getId().equals(baseSnapshotId)) {
-                return OfflineSaveOutcome.failure(
-                        "Player data changed while the offline edit was being prepared; "
-                                + "the edit was not applied. Retry the mutation.");
-            }
-
-            try {
-                currentHuskSync.getDatabase().addSnapshotWithoutRotation(user, snapshot);
-                if (currentHuskSync.getDatabase().getSnapshot(user, snapshot.getId())
-                        .filter(stored -> stored.getId().equals(snapshot.getId())).isEmpty()) {
-                    throw new IllegalStateException(
-                            "HuskSync did not confirm the inserted snapshot " + snapshot.getId());
-                }
-            } catch (RuntimeException databaseError) {
-                plugin.getLogger().log(Level.WARNING,
-                        "The offline YOV database snapshot write could not be confirmed for " + user.getUuid()
-                                + "; attempting to remove the provisional snapshot.",
-                        databaseError);
-                if (!rollbackProvisionalSnapshot(currentHuskSync, user, snapshot)) {
-                    return OfflineSaveOutcome.failure(
-                            "The database snapshot write failed and YOV could not confirm that "
-                                    + "the provisional snapshot was removed. The edit outcome is "
-                                    + "unknown; do not automatically retry a numeric mutation.");
-                }
-                return OfflineSaveOutcome.failure(
-                        "The database snapshot write failed and the provisional snapshot was "
-                                + "rolled back. The edit outcome is unknown; do not automatically "
-                                + "retry a numeric mutation.");
-            }
-
-            try {
-                if (!currentBus.evictOfflineSnapshotCacheNow(user.getUuid())) {
-                    if (!rollbackProvisionalSnapshot(currentHuskSync, user, snapshot)) {
-                        return provisionalRollbackFailure();
+    private CompletableFuture<OfflineEditResult> prepareOfflineEdit(
+            BukkitHuskSync backend, YovRedisDeltaBus bus, User user, Identifier key,
+            Function<Map<String, String>, OfflineEditResult> editor, int waits) {
+        return supplyStorage(() -> readStableOffline(backend, bus, user))
+                .orTimeout(dataReadTimeoutMillis, TimeUnit.MILLISECONDS)
+                .thenCompose(base -> {
+                    long nextSecond = (base.data().getTimestamp().toEpochSecond() + 1L) * 1000L;
+                    long waitMillis = nextSecond - System.currentTimeMillis();
+                    if (waitMillis > 0) {
+                        if (waitMillis > 5000L || waits >= 2) {
+                            return CompletableFuture.completedFuture(OfflineEditResult.fail(
+                                    "The snapshot clock is ahead or player data keeps changing. Retry later."));
+                        }
+                        return CompletableFuture.runAsync(() -> { },
+                                        CompletableFuture.delayedExecutor(waitMillis, TimeUnit.MILLISECONDS))
+                                .thenCompose(ignored -> prepareOfflineEdit(backend, bus, user, key, editor, waits + 1));
                     }
-                    return OfflineSaveOutcome.failure(
-                            "Player connected or began switching servers during the edit; "
-                                    + "the provisional snapshot was rolled back. The edit outcome "
-                                    + "is unknown; do not automatically retry a numeric mutation.");
-                }
-            } catch (RuntimeException cacheError) {
-                plugin.getLogger().log(Level.WARNING,
-                        "Could not confirm offline HuskSync cache eviction for " + user.getUuid(),
-                        cacheError);
-                if (!rollbackProvisionalSnapshot(currentHuskSync, user, snapshot)) {
-                    return provisionalRollbackFailure();
-                }
-                return OfflineSaveOutcome.failure(
-                        "Could not confirm offline cache eviction; the provisional snapshot "
-                                + "was rolled back. The edit outcome is unknown; do not "
-                                + "automatically retry a numeric mutation.");
-            }
+                    // A timed-out read must never start a write. Once insertion begins, await confirmation.
+                    return supplyStorage(() -> saveOffline(backend, bus, user, key, base, editor));
+                });
+    }
 
-            final YovRedisDeltaBus.PlayerNetworkState stateAfterSave;
-            try {
-                stateAfterSave = currentBus.readNetworkStateNow(user.getUuid());
-            } catch (RuntimeException redisError) {
-                if (!rollbackProvisionalSnapshot(currentHuskSync, user, snapshot)) {
-                    return provisionalRollbackFailure();
-                }
-                return OfflineSaveOutcome.failure(
-                        "Could not verify player presence after saving; the provisional "
-                                + "snapshot was rolled back. The edit outcome is unknown; "
-                                + "do not automatically retry a numeric mutation.");
+    private OfflineEditResult saveOffline(BukkitHuskSync backend, YovRedisDeltaBus bus,
+                                          User user, Identifier key, OfflineSnapshot base,
+                                          Function<Map<String, String>, OfflineEditResult> editor) {
+        if (closed) return OfflineEditResult.fail("YOV storage is closed.");
+        UUID id = user.getUuid();
+        var acquired = bus.tryOfflineLease(id);
+        if (acquired.isEmpty()) return OfflineEditResult.fail("Another server is editing this player.");
+        try (var lease = acquired.get()) {
+            OfflineSnapshot current = OfflineSnapshot.read(backend, bus, user);
+            if (!java.util.Arrays.equals(current.loginCache(), base.loginCache())
+                    || !PackedVariables.sameVersion(backend, current.data(), base.data())) {
+                return OfflineEditResult.fail("Player data changed during the offline edit. Retry later.");
             }
-            if (stateAfterSave.ownerServer().isPresent()) {
-                if (!rollbackProvisionalSnapshot(currentHuskSync, user, snapshot)) {
-                    return provisionalRollbackFailure();
-                }
-                return OfflineSaveOutcome.failure(
-                        "Player connected while the snapshot was being saved; the provisional "
-                                + "snapshot was rolled back. The edit outcome is unknown; "
-                                + "do not automatically retry a numeric mutation.");
-            }
-            if (stateAfterSave.serverSwitchInProgress()) {
-                if (!rollbackProvisionalSnapshot(currentHuskSync, user, snapshot)) {
-                    return provisionalRollbackFailure();
-                }
-                return OfflineSaveOutcome.failure(
-                        "Player began switching servers during the edit; the provisional "
-                                + "snapshot was rolled back. The edit outcome is unknown; "
-                                + "do not automatically retry a numeric mutation.");
-            }
+            Map<String, String> variables = normalize(PackedVariables.read(backend, current.data(), key));
+            OfflineEditResult result = editor.apply(variables);
+            if (!result.success()) return result;
+            DataSnapshot.Packed updated = PackedVariables.replace(backend, current.data(), key, normalize(variables));
 
-            final Optional<DataSnapshot.Packed> confirmedHead;
-            try {
-                confirmedHead = currentHuskSync.getDatabase().getLatestSnapshot(user);
-            } catch (RuntimeException databaseError) {
-                if (!rollbackProvisionalSnapshot(currentHuskSync, user, snapshot)) {
-                    return provisionalRollbackFailure();
-                }
-                return OfflineSaveOutcome.failure(
-                        "Could not confirm the database head after saving; the provisional "
-                                + "snapshot was rolled back. The edit outcome is unknown; "
-                                + "do not automatically retry a numeric mutation.");
+            var state = bus.readNetworkStateNow(id);
+            if (state.ownerServer().isPresent() || state.serverSwitchInProgress()) return serverSwitchFailure();
+            if (closed || !lease.isHeld()) return OfflineEditResult.fail("The offline edit expired before saving.");
+            if (updated.getTimestamp().toEpochSecond() <= current.data().getTimestamp().toEpochSecond()) {
+                return OfflineEditResult.fail("The snapshot clock changed before saving. Retry later.");
             }
-            if (confirmedHead.isEmpty()
-                    || !confirmedHead.get().getId().equals(snapshot.getId())) {
-                if (!rollbackProvisionalSnapshot(currentHuskSync, user, snapshot)) {
-                    return provisionalRollbackFailure();
-                }
-                return OfflineSaveOutcome.failure(
-                        "The database head changed or could not be confirmed after saving; "
-                                + "the provisional snapshot was rolled back. The edit outcome "
-                                + "is unknown; do not automatically retry a numeric mutation.");
+            return commitOffline(backend, bus, user, current, updated, lease,
+                    new OfflineEditResult(true, result.message(), variables));
+        }
+    }
+
+    private OfflineEditResult commitOffline(BukkitHuskSync backend, YovRedisDeltaBus bus, User user,
+                                            OfflineSnapshot base, DataSnapshot.Packed updated,
+                                            YovRedisDeltaBus.OfflineLease lease, OfflineEditResult result) {
+        var database = backend.getDatabase();
+        try {
+            database.addSnapshotWithoutRotation(user, updated);
+            if (database.getSnapshot(user, updated.getId())
+                    .filter(stored -> PackedVariables.sameVersion(backend, stored, updated)).isEmpty()) {
+                return rollBack(backend, user, updated, "HuskSync did not confirm the database write.");
             }
+            if (!lease.evictUnchangedCache(base.loginCache())) {
+                return rollBack(backend, user, updated, "The player, login cache or offline lease changed.");
+            }
+            var state = bus.readNetworkStateNow(user.getUuid());
+            if (state.ownerServer().isPresent() || state.serverSwitchInProgress()) {
+                return rollBack(backend, user, updated, "Player connected during the offline edit.");
+            }
+            if (database.getLatestSnapshot(user).filter(head -> head.getId().equals(updated.getId())).isEmpty()
+                    || !lease.isHeld()) {
+                return rollBack(backend, user, updated, "The latest database snapshot could not be confirmed.");
+            }
+        } catch (RuntimeException error) {
+            plugin.getLogger().log(Level.WARNING, "Could not confirm the offline YOV edit for " + user.getUuid(), error);
+            return rollBack(backend, user, updated, "Could not confirm the offline edit.");
+        }
+        pruneConfirmedOfflineSnapshots(backend, user, updated);
+        return result;
+    }
 
-            pruneConfirmedOfflineSnapshots(currentHuskSync, user, confirmedHead.get());
-
-            return OfflineSaveOutcome.success();
-        });
+    private OfflineEditResult rollBack(BukkitHuskSync backend, User user,
+                                       DataSnapshot.Packed updated, String reason) {
+        boolean removed = false;
+        try {
+            removed = backend.getDatabase().deleteSnapshot(user, updated.getId());
+        } catch (RuntimeException error) {
+            plugin.getLogger().log(Level.WARNING, "Could not roll back YOV snapshot " + updated.getId(), error);
+        }
+        String outcome = removed ? "The provisional snapshot was rolled back."
+                : "Could not verify removal of provisional snapshot " + updated.getId() + ".";
+        return OfflineEditResult.fail(reason + " " + outcome
+                + " The outcome is unknown. Do not automatically retry a numeric mutation.");
     }
 
     private void pruneConfirmedOfflineSnapshots(
@@ -967,12 +955,22 @@ public class HuskSyncVariableStore {
             int retained = Math.max(1, currentHuskSync.getSettings().getSynchronization()
                     .getMaxUserDataSnapshots());
             var database = currentHuskSync.getDatabase();
-            if (database.getUnpinnedSnapshotCount(user) <= retained) return;
+            int unpinnedCount = database.getUnpinnedSnapshotCount(user);
+            if (unpinnedCount <= retained) return;
 
-            List<DataSnapshot.Packed> unpinned = database.getAllSnapshots(user).stream()
+            List<DataSnapshot.Packed> history = database.getAllSnapshots(user);
+            List<DataSnapshot.Packed> unpinned = history.stream()
                     .filter(snapshot -> !snapshot.isPinned())
                     .sorted(Comparator.comparing(DataSnapshot.Packed::getTimestamp).reversed())
                     .toList();
+            // HuskSync's count reads SQL flags, while getAllSnapshots reads flags from the payloads.
+            // Its delete-by-ID operation does not protect a pinned row. Leave uncertain history intact.
+            if (unpinned.size() != unpinnedCount || history.stream().anyMatch(DataSnapshot.Packed::isInvalid)
+                    || unpinned.stream().noneMatch(entry -> entry.getId().equals(confirmedSnapshot.getId()))) {
+                plugin.getLogger().warning("Skipped YOV history cleanup for " + user.getUuid()
+                        + ". Check HuskSync snapshot history and pinned flags.");
+                return;
+            }
             int attempted = 0;
             for (int index = retained; index < unpinned.size() && attempted < 64; index++) {
                 DataSnapshot.Packed candidate = unpinned.get(index);
@@ -982,9 +980,10 @@ public class HuskSyncVariableStore {
                 }
                 attempted++;
                 Optional<DataSnapshot.Packed> current = database.getSnapshot(user, candidate.getId());
-                if (current.isPresent() && !current.get().isPinned()) {
-                    database.deleteSnapshot(user, candidate.getId());
-                }
+                if (current.isEmpty() || current.get().isPinned() || current.get().isInvalid()
+                        || database.getUnpinnedSnapshotCount(user) != unpinnedCount) return;
+                if (!database.deleteSnapshot(user, candidate.getId())) return;
+                unpinnedCount--;
             }
         } catch (RuntimeException cleanupError) {
             plugin.getLogger().log(Level.WARNING,
@@ -993,50 +992,14 @@ public class HuskSyncVariableStore {
         }
     }
 
-    private boolean rollbackProvisionalSnapshot(
-            BukkitHuskSync currentHuskSync, User user, DataSnapshot.Packed snapshot) {
-        try {
-            return currentHuskSync.getDatabase().deleteSnapshot(user, snapshot.getId());
-        } catch (RuntimeException ignored) {
-            return false;
-        }
-    }
-
-    private OfflineSaveOutcome provisionalRollbackFailure() {
-        return OfflineSaveOutcome.failure(
-                "Player presence changed or became unclear during the edit and the "
-                        + "provisional snapshot could not be rolled back safely. The edit "
-                        + "outcome is unknown; do not automatically retry a numeric mutation.");
-    }
-
     private OfflineEditResult serverSwitchFailure() {
         return OfflineEditResult.fail(
                 "Player is switching servers; retry after HuskSync synchronization completes.");
     }
 
-    private record OfflineSaveOutcome(boolean saved, String ownerServer, String failureMessage) {
-        private static OfflineSaveOutcome success() {
-            return new OfflineSaveOutcome(true, null, null);
-        }
-
-        private static OfflineSaveOutcome checkedOut(String ownerServer) {
-            return new OfflineSaveOutcome(false, ownerServer, null);
-        }
-
-        private static OfflineSaveOutcome failure(String message) {
-            return new OfflineSaveOutcome(false, null, message);
-        }
-    }
-
     private static final class OfflineEditPermit {
         private UUID playerId;
         private boolean released;
-    }
-
-    private Map<String, String> readOptionalSnapshot(Optional<DataSnapshot.Unpacked> optionalSnapshot,
-                                                     Identifier currentIdentifier) {
-        return optionalSnapshot.map(snapshot -> readVariables(snapshot, currentIdentifier))
-                .orElseGet(Collections::emptyMap);
     }
 
     private Map<String, String> readVariables(DataHolder holder, Identifier currentIdentifier) {
@@ -1052,6 +1015,9 @@ public class HuskSyncVariableStore {
             return normalize(yovData.getVariables());
         }
 
+        if (data.isPresent() || direct != null) {
+            throw new IllegalStateException("Another data type occupies yov:variables.");
+        }
         return Collections.emptyMap();
     }
 
@@ -1085,7 +1051,9 @@ public class HuskSyncVariableStore {
                 throw new IllegalArgumentException(
                         "Invalid HuskSync YOV snapshot: " + invalidEntry.get());
             }
-            normalized.put(key, value);
+            if (normalized.putIfAbsent(key, value) != null) {
+                throw new IllegalArgumentException("HuskSync has duplicate YOV variables after normalization: " + key);
+            }
         }
 
         limits.validateSnapshot(normalized).ifPresent(violation -> {

@@ -4,13 +4,36 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 
 public interface YOVApi {
+
+    /** Maximum UTF-8 bytes for stored values and numeric input strings. */
+    default int getMaxValueBytes() {
+        return 16_384;
+    }
+
+    private CompletableFuture<YOVOperationResult> withAmount(
+            String amount, Function<BigDecimal, CompletableFuture<YOVOperationResult>> operation) {
+        int max = getMaxValueBytes();
+        if (amount == null || amount.length() > max || amount.getBytes(StandardCharsets.UTF_8).length > max) {
+            return CompletableFuture.completedFuture(
+                    YOVOperationResult.failure("Invalid or oversized numeric input (limit " + max + " bytes)."));
+        }
+        final BigDecimal parsed;
+        try {
+            parsed = new BigDecimal(amount.trim());
+        } catch (NumberFormatException ex) {
+            return CompletableFuture.completedFuture(YOVOperationResult.failure("Invalid number: " + amount));
+        }
+        return operation.apply(parsed);
+    }
 
     @Nullable
     String getVariable(@NotNull UUID playerId, @NotNull String variable);
@@ -79,22 +102,14 @@ public interface YOVApi {
     default CompletableFuture<YOVOperationResult> addVariable(@NotNull UUID playerId,
                                                               @NotNull String variable,
                                                               @NotNull String amount) {
-        try {
-            return addVariable(playerId, variable, new BigDecimal(amount.trim()));
-        } catch (RuntimeException ex) {
-            return CompletableFuture.completedFuture(YOVOperationResult.failure("Invalid number: " + amount));
-        }
+        return withAmount(amount, parsed -> addVariable(playerId, variable, parsed));
     }
 
     @NotNull
     default CompletableFuture<YOVOperationResult> addVariable(@NotNull String playerName,
                                                               @NotNull String variable,
                                                               @NotNull String amount) {
-        try {
-            return addVariable(playerName, variable, new BigDecimal(amount.trim()));
-        } catch (RuntimeException ex) {
-            return CompletableFuture.completedFuture(YOVOperationResult.failure("Invalid number: " + amount));
-        }
+        return withAmount(amount, parsed -> addVariable(playerName, variable, parsed));
     }
 
     @NotNull
@@ -111,22 +126,14 @@ public interface YOVApi {
     default CompletableFuture<YOVOperationResult> remVariable(@NotNull UUID playerId,
                                                               @NotNull String variable,
                                                               @NotNull String amount) {
-        try {
-            return remVariable(playerId, variable, new BigDecimal(amount.trim()));
-        } catch (RuntimeException ex) {
-            return CompletableFuture.completedFuture(YOVOperationResult.failure("Invalid number: " + amount));
-        }
+        return withAmount(amount, parsed -> remVariable(playerId, variable, parsed));
     }
 
     @NotNull
     default CompletableFuture<YOVOperationResult> remVariable(@NotNull String playerName,
                                                               @NotNull String variable,
                                                               @NotNull String amount) {
-        try {
-            return remVariable(playerName, variable, new BigDecimal(amount.trim()));
-        } catch (RuntimeException ex) {
-            return CompletableFuture.completedFuture(YOVOperationResult.failure("Invalid number: " + amount));
-        }
+        return withAmount(amount, parsed -> remVariable(playerName, variable, parsed));
     }
 
     @NotNull

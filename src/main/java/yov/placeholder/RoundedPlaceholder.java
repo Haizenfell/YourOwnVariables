@@ -60,22 +60,21 @@ public class RoundedPlaceholder extends PlaceholderExpansion {
         VariableService.LocalValue local = variableService.readLocalValue(
                 player.getUniqueId(), parsed.variable());
         if (!local.ready()) return loadingValue;
-        String value = local.value();
+        return round(local.value(), parsed.decimals(), maxOutputCharacters);
+    }
+
+    static String round(String value, int decimals, int maxOutputCharacters) {
         if (value == null) return "null";
 
         try {
             BigDecimal numeric = new BigDecimal(value.trim());
-            long scaleDelta = Math.abs((long) numeric.scale() - parsed.decimals());
-            long integerCharacters = Math.max(
-                    1L, (long) numeric.precision() - numeric.scale() + 1L);
-            long estimatedCharacters = integerCharacters
-                    + (numeric.signum() < 0 ? 1L : 0L)
-                    + (parsed.decimals() > 0 ? parsed.decimals() + 1L : 0L);
-            if (scaleDelta > maxOutputCharacters
-                    || estimatedCharacters > maxOutputCharacters) {
+            long scaleDelta = Math.abs((long) numeric.scale() - decimals);
+            if (scaleDelta > maxOutputCharacters ||
+                    (long) numeric.precision() - numeric.scale() > maxOutputCharacters) {
                 return "null";
             }
-            String rounded = numeric.setScale(parsed.decimals(), RoundingMode.HALF_UP)
+            // Test the actual sign and carry after rounding, including values exactly at the limit.
+            String rounded = numeric.setScale(decimals, RoundingMode.HALF_UP)
                     .toPlainString();
             return rounded.length() <= maxOutputCharacters ? rounded : "null";
         } catch (NumberFormatException | ArithmeticException ex) {

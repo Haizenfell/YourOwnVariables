@@ -4,6 +4,7 @@ import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
+import org.bukkit.scheduler.BukkitTask;
 import yov.YOVPlugin;
 import yov.api.YOVOperationResult;
 import yov.api.event.YOVPlayerReadyEvent;
@@ -46,6 +47,7 @@ public final class VariableService {
     private final VariableLimits limits;
     private final YOVMetrics metrics;
     private final long syncTimeoutTicks;
+    private final long initialOwnerCheckTicks;
     private final boolean disconnectOnSyncFailure;
     private final String syncFailureMessage;
 
@@ -53,6 +55,7 @@ public final class VariableService {
     private final ConcurrentHashMap<UUID, PreloadAttempt> preloadAttempts = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, UUID> uuidByName = new ConcurrentHashMap<>();
     private final Set<TrackedMainCall<?>> pendingMainThreadCalls = ConcurrentHashMap.newKeySet();
+    private final Set<CompletableFuture<?>> pendingReads = ConcurrentHashMap.newKeySet();
     private final AtomicInteger pendingMainThreadCallCount = new AtomicInteger();
     private final AtomicInteger pendingAsyncReadCount = new AtomicInteger();
     private final AtomicLong generations = new AtomicLong();
@@ -90,6 +93,8 @@ public final class VariableService {
         this.metrics = Objects.requireNonNull(metrics, "metrics");
         this.syncTimeoutTicks = plugin.getConfig()
                 .getLong("husksync.sync-timeout-ticks", 600L);
+        this.initialOwnerCheckTicks = plugin.getConfig()
+                .getLong("husksync.initial-owner-check-ticks", 80L);
         this.disconnectOnSyncFailure = plugin.getConfig()
                 .getBoolean("husksync.disconnect-on-sync-failure", true);
         String configuredFailureMessage = plugin.getConfig().getString(
@@ -109,14 +114,32 @@ public final class VariableService {
     }
 
     public YOVMetrics.Snapshot metricsSnapshot() {
+        int sessions = 0;
         int ready = 0;
         int syncing = 0;
         for (PlayerState state : states.values()) {
             Phase phase = state.phase;
+            if (phase == Phase.CLOSING) continue;
+            sessions++;
             if (phase == Phase.READY) ready++;
             else if (phase == Phase.SYNCING) syncing++;
         }
-        return metrics.snapshot(states.size(), ready, syncing);
+        return metrics.snapshot(sessions, ready, syncing);
+    }
+
+    // Only read the reference off-thread. The Bukkit identity check happens on the main thread.
+    public Player sessionPlayer(UUID playerId) {
+        PlayerState state = playerId == null ? null : states.get(playerId);
+        return state == null ? null : state.sessionPlayer;
+    }
+
+    public Player sessionPlayer(String playerName) {
+        return sessionPlayer(findPlayerId(playerName));
+    }
+
+    public boolean isSynchronizing(Player player) {
+        PlayerState state = states.get(player.getUniqueId());
+        return state != null && state.sessionPlayer == player && state.phase == Phase.SYNCING;
     }
 
     public boolean isPlayerLoaded(String playerName) {
@@ -199,6 +222,10 @@ public final class VariableService {
         }
         indexName(replacement);
         scheduleSynchronizationTimeout(replacement, replacement.syncToken);
+        if (initialOwnerCheckTicks > 0L && plugin.isEnabled()) {
+            replacement.ownerCheck = Bukkit.getScheduler().runTaskLater(plugin,
+                    () -> checkInitialOwner(replacement), initialOwnerCheckTicks);
+        }
     }
 
     public Map<String, String> prepareIncomingSnapshot(Player player,
@@ -208,8 +235,11 @@ public final class VariableService {
         PlayerState state = stateForSession(player);
         long timeoutToken;
         synchronized (state) {
+            if (state.phase == Phase.CLOSING || state.phase == Phase.FAILED) {
+                throw new IllegalStateException("Cannot synchronize an inactive YOV session.");
+            }
             if (state.ready.isDone()) state.ready = new CompletableFuture<>();
-            boolean repeatedTransaction = Objects.equals(state.activeTransactionId, transactionId);
+            boolean repeatedTransaction = transactionId != null && transactionId.equals(state.activeTransactionId);
             Phase previousPhase = state.phase;
             if (!state.syncMetricOpen) openSyncMetric(state);
             if (!repeatedTransaction) {
@@ -235,7 +265,7 @@ public final class VariableService {
 
             applyDefaultValues(merged, getDefaultVariables());
             requireValidSnapshot(merged, "prepared HuskSync snapshot");
-            state.staged = new LinkedHashMap<>(merged);
+            state.staged = immutableSnapshot(merged);
             state.phase = Phase.SYNCING;
             state.published = PublishedSnapshot.NOT_READY;
             state.failureMessage = null;
@@ -256,6 +286,7 @@ public final class VariableService {
         List<PendingOperation> appliedByHuskSync = new ArrayList<>();
         List<PendingOperation> lateOperations = new ArrayList<>();
         Map<String, String> appliedSnapshot;
+        boolean replaced;
         Map<String, String> published = null;
         CompletableFuture<Map<String, String>> readyFuture;
         RuntimeException pushFailure = null;
@@ -266,6 +297,7 @@ public final class VariableService {
             Map<String, String> merged = normalizeIngestSnapshot(
                     appliedVariables, "applied HuskSync snapshot");
             appliedSnapshot = immutableSnapshot(merged);
+            replaced = state.activeTransactionId != null && !state.staged.equals(appliedSnapshot);
             boolean pushOnline = applyDefaultValues(merged, getDefaultVariables());
 
             if (!state.queued.isEmpty()) {
@@ -294,7 +326,6 @@ public final class VariableService {
             state.syncToken++;
 
             if (pushFailure == null) {
-                state.staged = new LinkedHashMap<>(merged);
                 state.phase = Phase.READY;
                 state.failureMessage = null;
                 published = publishReady(state, merged);
@@ -302,10 +333,18 @@ public final class VariableService {
                 state.phase = Phase.FAILED;
                 state.failureMessage = "Failed to publish synchronized YOV variables.";
                 publishUnavailable(state);
-                state.staged = new LinkedHashMap<>();
+                state.staged = Map.of();
             }
         }
 
+        if (replaced) {
+            logger.warning("Another listener changed the prepared YOV snapshot for " + playerId
+                    + ". Using the applied values and refusing to confirm pending changes.");
+            for (PendingOperation operation : appliedByHuskSync) {
+                operation.fail("The prepared YOV snapshot was replaced before application. "
+                        + "The outcome is unknown. Check the current value before retrying.");
+            }
+        }
         if (pushFailure != null) {
             String message = "Failed to publish synchronized YOV variables.";
             for (PendingOperation operation : appliedByHuskSync) {
@@ -322,14 +361,16 @@ public final class VariableService {
             throw pushFailure;
         }
 
-        for (PendingOperation operation : lateOperations) operation.complete(published);
-        for (PendingOperation operation : appliedByHuskSync) operation.complete(published);
-        readyFuture.complete(published);
-
-        if (player.isOnline() && Bukkit.getPlayer(playerId) == player) {
-            Bukkit.getPluginManager().callEvent(new YOVPlayerReadyEvent(player, published));
-        }
         recordSyncSucceeded(state);
+        for (PendingOperation operation : appliedByHuskSync) operation.complete(published);
+        for (PendingOperation operation : lateOperations) operation.complete(published);
+        // Completing a future can synchronously mutate, disconnect or resynchronize this player.
+        if (state.ready != readyFuture || state.phase != Phase.READY || states.get(playerId) != state) return;
+        readyFuture.complete(state.published.variables());
+        if (state.ready == readyFuture && state.phase == Phase.READY && states.get(playerId) == state
+                && player.isOnline() && Bukkit.getPlayer(playerId) == player) {
+            Bukkit.getPluginManager().callEvent(new YOVPlayerReadyEvent(player, state.published.variables()));
+        }
     }
 
     public void bootstrapReadyPlayer(Player player, Map<String, String> variables) {
@@ -356,7 +397,6 @@ public final class VariableService {
         if (defaultsChanged && persistDefaults) {
             store.pushOnline(player.getUniqueId(), loaded);
         }
-        state.staged = new LinkedHashMap<>(loaded);
         Map<String, String> published = publishReady(state, loaded);
 
         PlayerState previous = states.put(player.getUniqueId(), state);
@@ -403,7 +443,8 @@ public final class VariableService {
         PlayerState state = states.get(player.getUniqueId());
         if (state == null || state.sessionPlayer != player) return;
         retireState(state, "Player disconnected before the operation completed.");
-        removeNameIndex(state);
+        // Keep the session identity through this tick for async calls issued during quit.
+        // Its published snapshot has already been withdrawn.
     }
 
     public void unloadPlayer(Player expectedSession) {
@@ -433,7 +474,7 @@ public final class VariableService {
 
     public CompletableFuture<Boolean> prepareCloseForReload(long waitMillis) {
         acceptingMutations = false;
-        CompletableFuture<?>[] pending = pendingSynchronizationMutations();
+        CompletableFuture<?>[] pending = pendingBeforeReload();
         if (pending.length == 0 || allDone(pending)) {
             return CompletableFuture.completedFuture(true);
         }
@@ -450,7 +491,7 @@ public final class VariableService {
     }
 
     public boolean finishCloseForReload() {
-        return !acceptingMutations && allDone(pendingSynchronizationMutations());
+        return !acceptingMutations && allDone(pendingBeforeReload());
     }
 
     public void abortCloseForReload() {
@@ -477,10 +518,11 @@ public final class VariableService {
         }
     }
 
-    private CompletableFuture<?>[] pendingSynchronizationMutations() {
-        List<CompletableFuture<?>> pending = new ArrayList<>();
+    private CompletableFuture<?>[] pendingBeforeReload() {
+        List<CompletableFuture<?>> pending = new ArrayList<>(pendingReads);
         for (PlayerState state : states.values()) {
             synchronized (state) {
+                if (state.phase == Phase.SYNCING && !state.ready.isDone()) pending.add(state.ready);
                 for (PendingOperation operation : state.queued) {
                     if (!operation.future.isDone()) pending.add(operation.future);
                 }
@@ -515,15 +557,18 @@ public final class VariableService {
 
     public CompletableFuture<Map<String, String>> whenPlayerReady(UUID playerId) {
         if (!Bukkit.isPrimaryThread()) {
-            return callOnMainThread(() -> whenPlayerReady(playerId));
+            Player expected = sessionPlayer(playerId);
+            return callOnMainThread(() -> expected == null || Bukkit.getPlayer(playerId) != expected
+                    ? CompletableFuture.failedFuture(new IllegalStateException("Player session ended."))
+                    : whenPlayerReady(playerId));
         }
         if (playerId == null) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Player UUID cannot be null."));
         }
         PlayerState state = states.get(playerId);
-        if (state == null) {
+        if (state == null || state.sessionPlayer != Bukkit.getPlayer(playerId)) {
             Player player = Bukkit.getPlayer(playerId);
-            if (player != null) state = beginWaitingForSync(player);
+            state = player == null ? null : beginWaitingForSync(player);
         }
         if (state == null) {
             return CompletableFuture.failedFuture(new IllegalStateException("Player has no active YOV session."));
@@ -605,8 +650,7 @@ public final class VariableService {
                     () -> whenPlayerReady(online.getUniqueId())
                             .thenApply(values -> Optional.ofNullable(values.get(var))), false);
         }
-        return trackAsyncRead(() -> store.pullCurrent(requestedName), true)
-                .thenApply(this::withDefaultValues)
+        return readNonlocal(() -> store.currentSnapshot(requestedName))
                 .thenApply(values -> Optional.ofNullable(values.get(var)));
     }
 
@@ -624,8 +668,7 @@ public final class VariableService {
                     () -> whenPlayerReady(playerId)
                             .thenApply(values -> Optional.ofNullable(values.get(var))), false);
         }
-        return trackAsyncRead(() -> store.pullCurrent(playerId), true)
-                .thenApply(this::withDefaultValues)
+        return readNonlocal(() -> store.currentSnapshot(playerId))
                 .thenApply(values -> Optional.ofNullable(values.get(var)));
     }
 
@@ -640,8 +683,7 @@ public final class VariableService {
             return trackAsyncRead(
                     () -> whenPlayerReady(online.getUniqueId()).thenApply(LinkedHashMap::new), false);
         }
-        return trackAsyncRead(() -> store.pullCurrent(requestedName), true)
-                .thenApply(this::withDefaultValues);
+        return readNonlocal(() -> store.currentSnapshot(requestedName));
     }
 
     public CompletableFuture<Map<String, String>> getCurrentVariables(UUID playerId) {
@@ -654,13 +696,18 @@ public final class VariableService {
             return trackAsyncRead(
                     () -> whenPlayerReady(playerId).thenApply(LinkedHashMap::new), false);
         }
-        return trackAsyncRead(() -> store.pullCurrent(playerId), true)
-                .thenApply(this::withDefaultValues);
+        return readNonlocal(() -> store.currentSnapshot(playerId));
+    }
+
+    private CompletableFuture<Map<String, String>> readNonlocal(
+            Supplier<CompletableFuture<HuskSyncVariableStore.CurrentSnapshot>> query) {
+        return trackAsyncRead(() -> query.get().thenApply(snapshot -> snapshot.online()
+                ? snapshot.variables() : withDefaultValues(snapshot.variables())), true);
     }
 
     public CompletableFuture<YOVOperationResult> setVariable(String playerName, String variable, String value) {
         if (!Bukkit.isPrimaryThread()) {
-            return callOnMainThread(() -> setVariable(playerName, variable, value));
+            return scheduleMutation(sessionPlayer(playerName), () -> setVariable(playerName, variable, value));
         }
         if (!acceptingMutations || retired) return mutationAdmissionRejected();
         String requestedName = cleanPlayerName(playerName);
@@ -681,7 +728,7 @@ public final class VariableService {
 
     public CompletableFuture<YOVOperationResult> setVariable(UUID playerId, String variable, String value) {
         if (!Bukkit.isPrimaryThread()) {
-            return callOnMainThread(() -> setVariable(playerId, variable, value));
+            return scheduleMutation(sessionPlayer(playerId), () -> setVariable(playerId, variable, value));
         }
         if (!acceptingMutations || retired) return mutationAdmissionRejected();
         String var = normalizeVariable(variable);
@@ -701,36 +748,40 @@ public final class VariableService {
 
     public CompletableFuture<YOVOperationResult> deleteVariable(String playerName, String variable) {
         if (!Bukkit.isPrimaryThread()) {
-            return callOnMainThread(() -> deleteVariable(playerName, variable));
+            return scheduleMutation(sessionPlayer(playerName), () -> deleteVariable(playerName, variable));
         }
         if (!acceptingMutations || retired) return mutationAdmissionRejected();
         String requestedName = cleanPlayerName(playerName);
         String var = normalizeVariable(variable);
         if (requestedName == null || var == null) return failedOperation("Invalid player or variable.");
+        Optional<String> invalidName = limits.validateName(var);
+        if (invalidName.isPresent()) return limitRejectedOperation(invalidName.get());
         Player player = findOnlinePlayer(requestedName);
         if (player != null) return mutateOnline(player, PendingOperation.delete(var));
 
         return store.editOffline(requestedName, YovDeltaOperation.delete(var), variables -> {
             applyDefaultValues(variables, getDefaultVariables());
             String previous = variables.remove(var);
-            return new HuskSyncVariableStore.OfflineEditResult(true, previous, variables);
+            return validateOfflineMutation(variables, previous);
         }).thenApply(result -> operationResult(result, "Variable deleted."));
     }
 
     public CompletableFuture<YOVOperationResult> deleteVariable(UUID playerId, String variable) {
         if (!Bukkit.isPrimaryThread()) {
-            return callOnMainThread(() -> deleteVariable(playerId, variable));
+            return scheduleMutation(sessionPlayer(playerId), () -> deleteVariable(playerId, variable));
         }
         if (!acceptingMutations || retired) return mutationAdmissionRejected();
         String var = normalizeVariable(variable);
         if (playerId == null || var == null) return failedOperation("Invalid player UUID or variable.");
+        Optional<String> invalidName = limits.validateName(var);
+        if (invalidName.isPresent()) return limitRejectedOperation(invalidName.get());
         Player player = Bukkit.getPlayer(playerId);
         if (player != null) return mutateOnline(player, PendingOperation.delete(var));
 
         return store.editOffline(playerId, YovDeltaOperation.delete(var), variables -> {
             applyDefaultValues(variables, getDefaultVariables());
             String previous = variables.remove(var);
-            return new HuskSyncVariableStore.OfflineEditResult(true, previous, variables);
+            return validateOfflineMutation(variables, previous);
         }).thenApply(result -> operationResult(result, "Variable deleted."));
     }
 
@@ -752,7 +803,7 @@ public final class VariableService {
 
     public CompletableFuture<YOVOperationResult> clearPlayerVariables(String playerName) {
         if (!Bukkit.isPrimaryThread()) {
-            return callOnMainThread(() -> clearPlayerVariables(playerName));
+            return scheduleMutation(sessionPlayer(playerName), () -> clearPlayerVariables(playerName));
         }
         if (!acceptingMutations || retired) return mutationAdmissionRejected();
         String requestedName = cleanPlayerName(playerName);
@@ -770,7 +821,7 @@ public final class VariableService {
 
     public CompletableFuture<YOVOperationResult> clearPlayerVariables(UUID playerId) {
         if (!Bukkit.isPrimaryThread()) {
-            return callOnMainThread(() -> clearPlayerVariables(playerId));
+            return scheduleMutation(sessionPlayer(playerId), () -> clearPlayerVariables(playerId));
         }
         if (!acceptingMutations || retired) return mutationAdmissionRejected();
         if (playerId == null) return failedOperation("Invalid player UUID.");
@@ -820,7 +871,11 @@ public final class VariableService {
     }
 
     public void clearPlayerVariables(String playerName, CommandSender sender) {
-        deliver(clearPlayerVariables(playerName), sender, false,
+        clearPlayerVariables(playerName, sender, false);
+    }
+
+    public void clearPlayerVariables(String playerName, CommandSender sender, boolean silent) {
+        deliver(clearPlayerVariables(playerName), sender, silent,
                 result -> "§aRemoved §e" + result.value() + "§a variables.");
     }
 
@@ -835,7 +890,6 @@ public final class VariableService {
             try {
                 requireValidSnapshot(updated, "snapshot after applying defaults");
                 store.pushOnline(player.getUniqueId(), updated);
-                state.staged = new LinkedHashMap<>(updated);
                 publishReady(state, updated);
             } catch (RuntimeException error) {
                 logger.warning("Failed to apply default YOV variables for "
@@ -849,12 +903,14 @@ public final class VariableService {
                                                                BigDecimal amount,
                                                                boolean add) {
         if (!Bukkit.isPrimaryThread()) {
-            return callOnMainThread(() -> modifyNumber(playerName, variable, amount, add));
+            return scheduleMutation(sessionPlayer(playerName), () -> modifyNumber(playerName, variable, amount, add));
         }
         if (!acceptingMutations || retired) return mutationAdmissionRejected();
         String requestedName = cleanPlayerName(playerName);
         String var = normalizeVariable(variable);
         if (requestedName == null || var == null) return failedOperation("Invalid player or variable.");
+        Optional<String> invalidName = limits.validateName(var);
+        if (invalidName.isPresent()) return limitRejectedOperation(invalidName.get());
         if (amount == null) return failedOperation("Amount cannot be null.");
         Optional<String> invalidAmount = validateNumericSize(amount);
         if (invalidAmount.isPresent()) return limitRejectedOperation(invalidAmount.get());
@@ -865,9 +921,7 @@ public final class VariableService {
                     : PendingOperation.remove(var, amount));
         }
 
-        YovDeltaOperation remoteOperation = add
-                ? YovDeltaOperation.add(var, amount)
-                : YovDeltaOperation.remove(var, amount);
+        YovDeltaOperation remoteOperation = remoteNumberChange(var, amount, add);
         return store.editOffline(requestedName, remoteOperation, variables -> {
             applyDefaultValues(variables, getDefaultVariables());
             String current = variables.get(var);
@@ -893,11 +947,13 @@ public final class VariableService {
                                                                BigDecimal amount,
                                                                boolean add) {
         if (!Bukkit.isPrimaryThread()) {
-            return callOnMainThread(() -> modifyNumber(playerId, variable, amount, add));
+            return scheduleMutation(sessionPlayer(playerId), () -> modifyNumber(playerId, variable, amount, add));
         }
         if (!acceptingMutations || retired) return mutationAdmissionRejected();
         String var = normalizeVariable(variable);
         if (playerId == null || var == null) return failedOperation("Invalid player UUID or variable.");
+        Optional<String> invalidName = limits.validateName(var);
+        if (invalidName.isPresent()) return limitRejectedOperation(invalidName.get());
         if (amount == null) return failedOperation("Amount cannot be null.");
         Optional<String> invalidAmount = validateNumericSize(amount);
         if (invalidAmount.isPresent()) return limitRejectedOperation(invalidAmount.get());
@@ -908,9 +964,7 @@ public final class VariableService {
                     : PendingOperation.remove(var, amount));
         }
 
-        YovDeltaOperation remoteOperation = add
-                ? YovDeltaOperation.add(var, amount)
-                : YovDeltaOperation.remove(var, amount);
+        YovDeltaOperation remoteOperation = remoteNumberChange(var, amount, add);
         return store.editOffline(playerId, remoteOperation, variables -> {
             applyDefaultValues(variables, getDefaultVariables());
             String current = variables.get(var);
@@ -931,12 +985,24 @@ public final class VariableService {
         }).thenApply(result -> operationResult(result, "Variable updated."));
     }
 
+    private YovDeltaOperation remoteNumberChange(String variable, BigDecimal validatedAmount, boolean add) {
+        // The size guard above checked this exact plain representation. Sending the original
+        // scale or exponent could make a valid BigDecimal exceed the owner's input limit.
+        return new YovDeltaOperation(add ? YovDeltaOperation.Type.ADD : YovDeltaOperation.Type.REMOVE,
+                variable, normalizeNumeric(validatedAmount).toPlainString());
+    }
+
     private void modifyNumberCommand(String playerName,
                                      String variable,
                                      String amount,
                                      CommandSender sender,
                                      boolean silent,
                                      boolean add) {
+        if (amount == null || amount.length() > limits.maxValueBytes()
+                || amount.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > limits.maxValueBytes()) {
+            send(sender, silent, "§cInvalid or oversized numeric input.");
+            return;
+        }
         BigDecimal parsed;
         try {
             parsed = parseDecimal(amount);
@@ -954,7 +1020,11 @@ public final class VariableService {
     public CompletableFuture<HuskSyncVariableStore.OfflineEditResult> applyNetworkEdit(
             UUID playerId, YovDeltaOperation remoteOperation) {
         if (!Bukkit.isPrimaryThread()) {
-            return callOnMainThread(() -> applyNetworkEdit(playerId, remoteOperation));
+            Player expected = sessionPlayer(playerId);
+            return callOnMainThread(() -> expected == null || Bukkit.getPlayer(playerId) != expected
+                    ? CompletableFuture.completedFuture(HuskSyncVariableStore.OfflineEditResult.fail(
+                            "The owning player session ended."))
+                    : applyNetworkEdit(playerId, remoteOperation));
         }
         if (retired || !acceptingMutations || playerId == null || remoteOperation == null) {
             return CompletableFuture.completedFuture(HuskSyncVariableStore.OfflineEditResult.fail(
@@ -963,17 +1033,20 @@ public final class VariableService {
 
         Player player = Bukkit.getPlayer(playerId);
         PlayerState state = states.get(playerId);
+        boolean read = remoteOperation.type() == YovDeltaOperation.Type.READ;
         if (player == null || !player.isOnline() || Bukkit.getPlayer(playerId) != player
                 || state == null || state.sessionPlayer != player
                 || state.phase != Phase.READY || !state.published.ready()) {
-            metrics.mutationRejected(YOVMetrics.RejectReason.REMOTE_ONLINE);
+            if (!read) metrics.mutationRejected(YOVMetrics.RejectReason.REMOTE_ONLINE);
             return CompletableFuture.completedFuture(HuskSyncVariableStore.OfflineEditResult.fail(
                     "The player is not READY on the owning server."));
         }
+        if (read) return CompletableFuture.completedFuture(
+                HuskSyncVariableStore.OfflineEditResult.success(state.published.variables()));
 
         String variable = remoteOperation.type() == YovDeltaOperation.Type.CLEAR
                 ? null : normalizeVariable(remoteOperation.variable());
-        if (remoteOperation.type() != YovDeltaOperation.Type.CLEAR && variable == null) {
+        if (remoteOperation.type() != YovDeltaOperation.Type.CLEAR && limits.validateName(variable).isPresent()) {
             return CompletableFuture.completedFuture(HuskSyncVariableStore.OfflineEditResult.fail(
                     "The remote variable name is invalid."));
         }
@@ -991,6 +1064,7 @@ public final class VariableService {
                 }
                 case DELETE -> PendingOperation.delete(variable);
                 case ADD, REMOVE -> {
+                    if (limits.validateEntry(variable, remoteOperation.operand()).isPresent()) yield null;
                     BigDecimal amount = new BigDecimal(remoteOperation.operand());
                     if (validateNumericSize(amount).isPresent()) yield null;
                     yield remoteOperation.type() == YovDeltaOperation.Type.ADD
@@ -998,6 +1072,7 @@ public final class VariableService {
                             : PendingOperation.remove(variable, amount);
                 }
                 case CLEAR -> PendingOperation.clear();
+                case READ -> throw new IllegalStateException("Reads are handled before mutations.");
             };
         } catch (RuntimeException invalid) {
             return CompletableFuture.completedFuture(HuskSyncVariableStore.OfflineEditResult.fail(
@@ -1038,7 +1113,7 @@ public final class VariableService {
                 state.name = player.getName();
                 indexName(state);
             }
-            if (state.phase == Phase.FAILED) {
+            if (state.phase == Phase.FAILED || state.phase == Phase.CLOSING) {
                 metrics.mutationRejected(YOVMetrics.RejectReason.OTHER);
                 operation.future.complete(YOVOperationResult.failure(
                         state.failureMessage != null
@@ -1072,7 +1147,6 @@ public final class VariableService {
             if (operation.errorMessage == null) {
                 try {
                     store.pushOnline(player.getUniqueId(), updated);
-                    state.staged = new LinkedHashMap<>(updated);
                     snapshot = publishReady(state, updated);
                 } catch (RuntimeException error) {
                     logger.warning("Failed to publish an online YOV mutation for "
@@ -1171,7 +1245,6 @@ public final class VariableService {
                 state.rollbackVariables = null;
                 state.syncToken++;
                 if (restoreFailure == null) {
-                    state.staged = new LinkedHashMap<>(restored);
                     state.phase = Phase.READY;
                     state.failureMessage = null;
                     restored = publishReady(state, restored);
@@ -1179,7 +1252,7 @@ public final class VariableService {
                     state.phase = Phase.FAILED;
                     state.failureMessage = "Failed to restore YOV variables after a cancelled synchronization.";
                     publishUnavailable(state);
-                    state.staged = new LinkedHashMap<>();
+                    state.staged = Map.of();
                 }
             }
         }
@@ -1216,7 +1289,9 @@ public final class VariableService {
         }
 
         for (PendingOperation operation : completed) operation.complete(restored);
-        readyFuture.complete(restored);
+        if (state.ready == readyFuture && state.phase == Phase.READY) {
+            readyFuture.complete(state.published.variables());
+        }
     }
 
     public long synchronizationToken(Player player) {
@@ -1256,7 +1331,7 @@ public final class VariableService {
         synchronized (state) {
             if (states.get(playerId) != state || state.sessionPlayer != player) return;
             if (expectedToken >= 0L && state.syncToken != expectedToken) return;
-            if (state.phase == Phase.FAILED) return;
+            if (state.phase == Phase.FAILED || state.phase == Phase.CLOSING) return;
             if (state.ready.isDone()) state.ready = new CompletableFuture<>();
             state.phase = Phase.FAILED;
             state.failureMessage = failure;
@@ -1264,7 +1339,7 @@ public final class VariableService {
             state.rollbackVariables = null;
             state.syncToken++;
             publishUnavailable(state);
-            state.staged = new LinkedHashMap<>();
+            state.staged = Map.of();
         }
         recordSyncFailed(state);
         failPending(state, failure);
@@ -1272,10 +1347,8 @@ public final class VariableService {
     }
 
     private void disconnectFailedSession(PlayerState state, Player player) {
-        if (!plugin.isEnabled() || !disconnectOnSyncFailure) {
-            store.unlockPlayer(state.playerId);
-            return;
-        }
+        // Unlocking an incomplete login lets HuskSync save an empty player on quit.
+        if (!plugin.isEnabled() || !disconnectOnSyncFailure) return;
 
         Runnable disconnect = () -> {
             if (states.get(state.playerId) != state || state.phase != Phase.FAILED
@@ -1286,15 +1359,33 @@ public final class VariableService {
         if (Bukkit.isPrimaryThread()) {
             disconnect.run();
         } else {
-            store.unlockPlayer(state.playerId);
             Bukkit.getScheduler().runTask(plugin, disconnect);
         }
     }
 
+    // HuskSync 4.1 may fall back to SQL after waiting for a foreign checkout for 100 ticks.
+    // Intervene only while still waiting for the first snapshot / new-user completion.
+    private void checkInitialOwner(PlayerState state) {
+        if (!awaitingInitialSync(state)) return;
+        store.ownsCheckout(state.playerId).orTimeout(500L, TimeUnit.MILLISECONDS)
+                .whenComplete((owned, error) -> runSync(() -> {
+                    if (!awaitingInitialSync(state) || (error == null && Boolean.TRUE.equals(owned))) return;
+                    logger.warning("Initial HuskSync ownership could not be verified for " + state.playerId
+                            + ". Refusing to publish an unconfirmed login.");
+                    failSynchronization(state.sessionPlayer, 0L, "HuskSync ownership was not confirmed.");
+                }));
+    }
+
+    private boolean awaitingInitialSync(PlayerState state) {
+        return !retired && states.get(state.playerId) == state && state.phase == Phase.SYNCING
+                && state.syncToken == 0L && Bukkit.getPlayer(state.playerId) == state.sessionPlayer;
+    }
+
     private void scheduleSynchronizationTimeout(PlayerState state, long token) {
+        state.cancelTimeouts();
         if (syncTimeoutTicks <= 0L || !plugin.isEnabled()) return;
 
-        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+        state.timeout = Bukkit.getScheduler().runTaskLater(plugin, () -> {
             if (retired) return;
             if (states.get(state.playerId) != state) return;
             synchronized (state) {
@@ -1342,7 +1433,7 @@ public final class VariableService {
 
     private HuskSyncVariableStore.OfflineEditResult validateOfflineMutation(
             Map<String, String> variables, String resultValue) {
-        Optional<String> invalid = limits.validateSnapshot(variables);
+        Optional<String> invalid = limits.validateMutation(variables, getDefaultVariables());
         if (invalid.isPresent()) {
             metrics.mutationRejected(YOVMetrics.RejectReason.LIMIT);
             return HuskSyncVariableStore.OfflineEditResult.fail(limitFailureMessage(invalid.get()));
@@ -1357,7 +1448,7 @@ public final class VariableService {
         operation.applyTo(variables, this);
         if (operation.errorMessage != null || previous == null) return;
 
-        Optional<String> invalid = limits.validateSnapshot(variables);
+        Optional<String> invalid = limits.validateMutation(variables, getDefaultVariables());
         if (invalid.isEmpty()) return;
         variables.clear();
         variables.putAll(previous);
@@ -1418,7 +1509,9 @@ public final class VariableService {
             }
             Optional<String> invalidEntry = limits.validateEntry(key, value);
             if (invalidEntry.isPresent()) throw invalidSnapshot(context, invalidEntry.get());
-            normalized.put(key, value);
+            if (normalized.putIfAbsent(key, value) != null) {
+                throw invalidSnapshot(context, "Duplicate variable after normalization: " + key);
+            }
         }
         requireValidSnapshot(normalized, context);
         return normalized;
@@ -1436,6 +1529,7 @@ public final class VariableService {
                                              Map<String, String> variables) {
         requireValidSnapshot(variables, "published player snapshot");
         Map<String, String> immutable = immutableSnapshot(variables);
+        state.staged = Map.of();
         state.published = new PublishedSnapshot(true, immutable);
         return immutable;
     }
@@ -1606,6 +1700,7 @@ public final class VariableService {
     private <T> CompletableFuture<T> trackAsyncRead(
             Supplier<CompletableFuture<T>> operationFactory,
             boolean offline) {
+        if (retired) return CompletableFuture.failedFuture(new IllegalStateException("YOV runtime was retired."));
         int pending = pendingAsyncReadCount.incrementAndGet();
         if (pending > limits.maxPendingApiCallsGlobal()) {
             pendingAsyncReadCount.decrementAndGet();
@@ -1623,7 +1718,10 @@ public final class VariableService {
             if (offline) metrics.offlineRead(true);
             return CompletableFuture.failedFuture(error);
         }
+        // Include the complete read, even while it waits for an earlier write to this UUID.
+        if (!operation.isDone()) pendingReads.add(operation);
         operation.whenComplete((result, error) -> {
+            pendingReads.remove(operation);
             pendingAsyncReadCount.decrementAndGet();
             if (offline) metrics.offlineRead(error != null);
         });
@@ -1631,6 +1729,12 @@ public final class VariableService {
     }
 
     public record LocalValue(boolean ready, String value) {
+    }
+
+    private CompletableFuture<YOVOperationResult> scheduleMutation(Player expected,
+            Supplier<CompletableFuture<YOVOperationResult>> operation) {
+        return callOnMainThread(() -> expected != null && Bukkit.getPlayer(expected.getUniqueId()) != expected
+                ? failedOperation("Player session ended.") : operation.get());
     }
 
     private <T> CompletableFuture<T> callOnMainThread(Supplier<CompletableFuture<T>> operation) {
@@ -1712,14 +1816,15 @@ public final class VariableService {
 
     private void retireState(PlayerState state, String message) {
         synchronized (state) {
+            if (state.phase == Phase.CLOSING) return;
             if (state.ready.isDone()) state.ready = new CompletableFuture<>();
-            state.phase = Phase.FAILED;
+            state.phase = Phase.CLOSING;
             state.failureMessage = message;
             state.activeTransactionId = null;
             state.rollbackVariables = null;
             state.syncToken++;
             publishUnavailable(state);
-            state.staged = new LinkedHashMap<>();
+            state.staged = Map.of();
         }
         recordSyncFailed(state);
         failPending(state, message);
@@ -1744,6 +1849,7 @@ public final class VariableService {
 
     private long closeSyncMetric(PlayerState state) {
         synchronized (state) {
+            state.cancelTimeouts();
             if (!state.syncMetricOpen) return -1L;
             state.syncMetricOpen = false;
             return Math.max(0L, System.nanoTime() - state.syncStartedNanos);
@@ -1753,7 +1859,7 @@ public final class VariableService {
     public record PreloadAttempt(UUID playerId, long generation, CompletableFuture<Void> completion) {
     }
 
-    private enum Phase { SYNCING, READY, FAILED }
+    private enum Phase { SYNCING, READY, FAILED, CLOSING }
 
     private enum OperationType { SET, DELETE, ADD, REMOVE, CLEAR }
 
@@ -1800,16 +1906,25 @@ public final class VariableService {
         private UUID activeTransactionId;
         private Map<String, String> rollbackVariables;
         private long syncToken;
+        private BukkitTask timeout;
+        private BukkitTask ownerCheck;
         private long syncStartedNanos;
         private boolean syncMetricOpen;
         private boolean defaultBackfillPending;
-        private Map<String, String> staged = new LinkedHashMap<>();
+        private Map<String, String> staged = Map.of();
 
         private PlayerState(UUID playerId, String name, Phase phase, Player sessionPlayer) {
             this.playerId = playerId;
             this.name = name;
             this.phase = phase;
             this.sessionPlayer = sessionPlayer;
+        }
+
+        private void cancelTimeouts() {
+            if (timeout != null) timeout.cancel();
+            if (ownerCheck != null) ownerCheck.cancel();
+            timeout = null;
+            ownerCheck = null;
         }
     }
 
@@ -1886,9 +2001,7 @@ public final class VariableService {
         }
 
         private boolean requiresLimitValidation() {
-            return type == OperationType.SET
-                    || type == OperationType.ADD
-                    || type == OperationType.REMOVE;
+            return type != OperationType.CLEAR;
         }
 
         private void complete(Map<String, String> snapshot) {

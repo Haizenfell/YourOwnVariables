@@ -3,13 +3,19 @@ package yov.defaults;
 import org.bukkit.Bukkit;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.nodes.MappingNode;
+import org.yaml.snakeyaml.nodes.ScalarNode;
+import org.yaml.snakeyaml.nodes.Tag;
 import yov.YOVPlugin;
 import yov.service.VariableService;
 
 import java.io.File;
 import java.io.InputStream;
+import java.io.StringReader;
 import java.nio.file.Files;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -57,11 +63,14 @@ public class DefaultVariables {
             }
             String value = String.valueOf(configuredValue);
             String normalized = service.normalizeVariable(key);
-            if (normalized == null || value == null) {
+            if (normalized == null) {
                 throw new IllegalStateException(
                         "default_variables.yml contains an invalid player variable: " + key);
             }
-            values.put(normalized, value);
+            if (values.putIfAbsent(normalized, value) != null) {
+                throw new IllegalStateException(
+                        "default_variables.yml: duplicate variable after normalization: " + normalized);
+            }
         }
         service.limits().validateSnapshot(values).ifPresent(violation -> {
             throw new IllegalStateException(
@@ -90,12 +99,40 @@ public class DefaultVariables {
 
         YamlConfiguration loaded = new YamlConfiguration();
         try {
-            loaded.load(file);
+            String text = Files.readString(file.toPath());
+            validateMapping(text);
+            loaded.loadFromString(text);
         } catch (Exception error) {
             throw new IllegalStateException(
                     "Could not parse default_variables.yml; defaults are mandatory.", error);
         }
         defaults = loaded;
         rebuildCache();
+    }
+
+    // Bukkit removes YAML nulls and collapses duplicate keys before exposing the section.
+    static void validateMapping(String text) {
+        var root = new Yaml().compose(new StringReader(text));
+        if (root == null) return;
+        if (!(root instanceof MappingNode mapping)) {
+            throw new IllegalArgumentException("Expected a mapping in default_variables.yml.");
+        }
+        boolean found = false;
+        for (var entry : mapping.getValue()) {
+            if (!(entry.getKeyNode() instanceof ScalarNode key) || !"player_variables".equals(key.getValue())) {
+                continue;
+            }
+            if (found || !(entry.getValueNode() instanceof MappingNode variables)) {
+                throw new IllegalArgumentException("Expected one player_variables mapping.");
+            }
+            found = true;
+            var keys = new HashSet<String>();
+            for (var variable : variables.getValue()) {
+                if (!(variable.getKeyNode() instanceof ScalarNode name) || Tag.NULL.equals(name.getTag())
+                        || !keys.add(name.getValue()) || Tag.NULL.equals(variable.getValueNode().getTag())) {
+                    throw new IllegalArgumentException("Null or duplicate entry in player_variables.");
+                }
+            }
+        }
     }
 }
