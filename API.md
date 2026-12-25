@@ -1,6 +1,6 @@
 # YourOwnVariables Java API
 
-This reference covers the local 6.1-SNAPSHOT build. The published 6.0 API remains usable for existing integrations. Installation, server configuration, commands and placeholder syntax are in the [README](README.md).
+This reference covers the local 6.2 build. The published 6.0 API remains usable for existing integrations. Installation, server configuration, commands and placeholder syntax are in the [README](README.md).
 
 YOV stores string variables for players. Commands, placeholders, and the Java API use the same UUID-based player data, persisted as HuskSync custom data. There are no world or global variables.
 
@@ -55,7 +55,7 @@ The API provider remains stable across a successful `/yov reload`; it delegates 
 
 ## Player identity and variable names
 
-Prefer UUIDs for all persistent changes. For a player on a different backend or offline, YOV checks the exact stored name returned by HuskSync. A different capitalization can cause a refusal. Multiple users sharing the exact same name cannot be disambiguated by this lookup. Unknown users are never created by a mutation.
+Prefer UUIDs for all persistent changes. Begin name resolution on the server thread. A name must match a ready local player or a ready remote profile provided by TwilightIdentity in `enforce`. Historical names are never selected. Use the UUID overload for a delayed or offline operation. In commands use `uuid:<canonical UUID>`. A malformed explicit UUID is rejected.
 
 Variable names are trimmed and converted to lowercase using `Locale.ROOT`. An empty normalized name is invalid. `normalizeVariable(String)` returns the normalized name, or `null` for a null or empty input. Size limits are checked separately when data is loaded or changed.
 
@@ -182,7 +182,7 @@ yov.getCurrentVariables(playerId).thenAccept(variables -> {
 | Method | Result |
 | --- | --- |
 | `getCurrentVariable(UUID playerId, String variable)` | `CompletableFuture<Optional<String>>` for one value. |
-| `getCurrentVariable(String playerName, String variable)` | The same read using HuskSync's player-name lookup. |
+| `getCurrentVariable(String playerName, String variable)` | The same read after resolving the exact active player. |
 | `getCurrentVariables(UUID playerId)` | `CompletableFuture<Map<String, String>>` containing an immutable snapshot. |
 | `getCurrentVariables(String playerName)` | The same snapshot read using a player name. |
 
@@ -260,7 +260,15 @@ YOV reads HuskSync's ownership and server-switch markers. When another server ow
 
 This path does not apply an old full player snapshot to an online player. Unrelated data such as inventory, location, and experience is not replaced by the variable edit. The owning backend must run a compatible YOV instance, and all participating backends must share the required HuskSync cluster, Redis, database, and unique server identifiers.
 
+### Conditional and grouped updates in 6.2
+
+`compareAndSetVariable(UUID, variable, expected, replacement)` compares the raw value on the owning backend or during a guarded offline edit. `null` means absent, distinct from an empty string. A stale comparison fails. Read again before deciding whether to submit a new request.
+
+`adjustReady(Player, Map<String, BigDecimal>)` returns a `YOVOperationResult` immediately. Call on the main thread with the exact ready Player. All signed deltas must validate, with unique normalized keys and no overdraft. Success publishes one local update. HuskSync persists it on its normal schedule. This operation does not commit another plugin's database or prevent retries from applying a fresh credit.
+
 ### Confirmed offline players
+
+With TwilightIdentity in `enforce`, the absence of a Redis checkout alone is insufficient. Editing requires clearance from the shared registry too. A session, an unresolved save or a failed lookup blocks the write. Keep the original HuskSync and Redis checks enabled.
 
 Offline mutations retain the per-UUID queue in this process. Before editing, YOV checks ownership and switch markers and waits for HuskSync's online lookup window. A live response without a checkout blocks offline editing. YOV then reads the database and the binary login cache without consuming the cached snapshot. It verifies a second time under an expiring Redis lease shared by cooperating YOV backends. Competing callers can receive an explicit conflict.
 

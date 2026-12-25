@@ -639,19 +639,9 @@ public final class VariableService {
         if (!Bukkit.isPrimaryThread()) {
             return callOnMainThread(() -> getCurrentValue(playerName, variable));
         }
-        String requestedName = cleanPlayerName(playerName);
-        String var = normalizeVariable(variable);
-        if (requestedName == null || var == null) {
-            return CompletableFuture.completedFuture(Optional.empty());
-        }
-        Player online = findOnlinePlayer(requestedName);
-        if (online != null) {
-            return trackAsyncRead(
-                    () -> whenPlayerReady(online.getUniqueId())
-                            .thenApply(values -> Optional.ofNullable(values.get(var))), false);
-        }
-        return readNonlocal(() -> store.currentSnapshot(requestedName))
-                .thenApply(values -> Optional.ofNullable(values.get(var)));
+        return PlayerTarget.resolve(playerName).thenCompose(id -> id == null
+                ? CompletableFuture.failedFuture(new IllegalArgumentException("Unverified player. Use uuid:<UUID>."))
+                : callOnMainThread(() -> getCurrentValue(id, variable)));
     }
 
     public CompletableFuture<Optional<String>> getCurrentValue(UUID playerId, String variable) {
@@ -676,14 +666,9 @@ public final class VariableService {
         if (!Bukkit.isPrimaryThread()) {
             return callOnMainThread(() -> getCurrentVariables(playerName));
         }
-        String requestedName = cleanPlayerName(playerName);
-        if (requestedName == null) return CompletableFuture.completedFuture(Collections.emptyMap());
-        Player online = findOnlinePlayer(requestedName);
-        if (online != null) {
-            return trackAsyncRead(
-                    () -> whenPlayerReady(online.getUniqueId()).thenApply(LinkedHashMap::new), false);
-        }
-        return readNonlocal(() -> store.currentSnapshot(requestedName));
+        return PlayerTarget.resolve(playerName).thenCompose(id -> id == null
+                ? CompletableFuture.failedFuture(new IllegalArgumentException("Unverified player. Use uuid:<UUID>."))
+                : callOnMainThread(() -> getCurrentVariables(id)));
     }
 
     public CompletableFuture<Map<String, String>> getCurrentVariables(UUID playerId) {
@@ -705,25 +690,19 @@ public final class VariableService {
                 ? snapshot.variables() : withDefaultValues(snapshot.variables())), true);
     }
 
+    private CompletableFuture<YOVOperationResult> namedMutation(
+            String playerName, java.util.function.Function<UUID,CompletableFuture<YOVOperationResult>> operation) {
+        return PlayerTarget.resolve(playerName).thenCompose(id -> id == null
+                ? failedOperation("Unverified player. Use a current full name or uuid:<UUID>.")
+                : callOnMainThread(() -> operation.apply(id)));
+    }
+
     public CompletableFuture<YOVOperationResult> setVariable(String playerName, String variable, String value) {
         if (!Bukkit.isPrimaryThread()) {
             return scheduleMutation(sessionPlayer(playerName), () -> setVariable(playerName, variable, value));
         }
         if (!acceptingMutations || retired) return mutationAdmissionRejected();
-        String requestedName = cleanPlayerName(playerName);
-        String var = normalizeVariable(variable);
-        if (requestedName == null || var == null) return failedOperation("Invalid player or variable.");
-        if (value == null) return failedOperation("Value cannot be null.");
-        Optional<String> invalidEntry = limits.validateEntry(var, value);
-        if (invalidEntry.isPresent()) return limitRejectedOperation(invalidEntry.get());
-        Player player = findOnlinePlayer(requestedName);
-        if (player != null) return mutateOnline(player, PendingOperation.set(var, value));
-
-        return store.editOffline(requestedName, YovDeltaOperation.set(var, value), variables -> {
-            applyDefaultValues(variables, getDefaultVariables());
-            variables.put(var, value);
-            return validateOfflineMutation(variables, value);
-        }).thenApply(result -> operationResult(result, "Variable set."));
+        return namedMutation(playerName, id -> setVariable(id, variable, value));
     }
 
     public CompletableFuture<YOVOperationResult> setVariable(UUID playerId, String variable, String value) {
@@ -751,19 +730,7 @@ public final class VariableService {
             return scheduleMutation(sessionPlayer(playerName), () -> deleteVariable(playerName, variable));
         }
         if (!acceptingMutations || retired) return mutationAdmissionRejected();
-        String requestedName = cleanPlayerName(playerName);
-        String var = normalizeVariable(variable);
-        if (requestedName == null || var == null) return failedOperation("Invalid player or variable.");
-        Optional<String> invalidName = limits.validateName(var);
-        if (invalidName.isPresent()) return limitRejectedOperation(invalidName.get());
-        Player player = findOnlinePlayer(requestedName);
-        if (player != null) return mutateOnline(player, PendingOperation.delete(var));
-
-        return store.editOffline(requestedName, YovDeltaOperation.delete(var), variables -> {
-            applyDefaultValues(variables, getDefaultVariables());
-            String previous = variables.remove(var);
-            return validateOfflineMutation(variables, previous);
-        }).thenApply(result -> operationResult(result, "Variable deleted."));
+        return namedMutation(playerName, id -> deleteVariable(id, variable));
     }
 
     public CompletableFuture<YOVOperationResult> deleteVariable(UUID playerId, String variable) {
@@ -806,17 +773,7 @@ public final class VariableService {
             return scheduleMutation(sessionPlayer(playerName), () -> clearPlayerVariables(playerName));
         }
         if (!acceptingMutations || retired) return mutationAdmissionRejected();
-        String requestedName = cleanPlayerName(playerName);
-        if (requestedName == null) return failedOperation("Invalid player.");
-        Player player = findOnlinePlayer(requestedName);
-        if (player != null) return mutateOnline(player, PendingOperation.clear());
-
-        return store.editOffline(requestedName, YovDeltaOperation.clear(), variables -> {
-            applyDefaultValues(variables, getDefaultVariables());
-            int removed = variables.size();
-            variables.clear();
-            return new HuskSyncVariableStore.OfflineEditResult(true, String.valueOf(removed), variables);
-        }).thenApply(result -> operationResult(result, "Variables cleared."));
+        return namedMutation(playerName, id -> clearPlayerVariables(id));
     }
 
     public CompletableFuture<YOVOperationResult> clearPlayerVariables(UUID playerId) {
@@ -906,40 +863,7 @@ public final class VariableService {
             return scheduleMutation(sessionPlayer(playerName), () -> modifyNumber(playerName, variable, amount, add));
         }
         if (!acceptingMutations || retired) return mutationAdmissionRejected();
-        String requestedName = cleanPlayerName(playerName);
-        String var = normalizeVariable(variable);
-        if (requestedName == null || var == null) return failedOperation("Invalid player or variable.");
-        Optional<String> invalidName = limits.validateName(var);
-        if (invalidName.isPresent()) return limitRejectedOperation(invalidName.get());
-        if (amount == null) return failedOperation("Amount cannot be null.");
-        Optional<String> invalidAmount = validateNumericSize(amount);
-        if (invalidAmount.isPresent()) return limitRejectedOperation(invalidAmount.get());
-        Player player = findOnlinePlayer(requestedName);
-        if (player != null) {
-            return mutateOnline(player, add
-                    ? PendingOperation.add(var, amount)
-                    : PendingOperation.remove(var, amount));
-        }
-
-        YovDeltaOperation remoteOperation = remoteNumberChange(var, amount, add);
-        return store.editOffline(requestedName, remoteOperation, variables -> {
-            applyDefaultValues(variables, getDefaultVariables());
-            String current = variables.get(var);
-            BigDecimal currentNumber;
-            try {
-                currentNumber = current == null ? BigDecimal.ZERO : parseDecimal(current);
-            } catch (NumberFormatException ex) {
-                return HuskSyncVariableStore.OfflineEditResult.fail("Variable '" + var + "' is not numeric.");
-            }
-            NumericCalculation calculation = calculateNumeric(currentNumber, amount, add);
-            if (calculation.failed()) {
-                metrics.mutationRejected(YOVMetrics.RejectReason.LIMIT);
-                return HuskSyncVariableStore.OfflineEditResult.fail(calculation.error());
-            }
-            String result = calculation.value();
-            variables.put(var, result);
-            return validateOfflineMutation(variables, result);
-        }).thenApply(result -> operationResult(result, "Variable updated."));
+        return namedMutation(playerName, id -> modifyNumber(id, variable, amount, add));
     }
 
     private CompletableFuture<YOVOperationResult> modifyNumber(UUID playerId,
@@ -1062,6 +986,10 @@ public final class VariableService {
                     }
                     yield PendingOperation.set(variable, value);
                 }
+                case COMPARE_AND_SET -> {
+                    var change = YovDeltaOperation.Replacement.decode(remoteOperation.operand());
+                    yield validReplacement(variable, change) ? PendingOperation.conditional(variable, change) : null;
+                }
                 case DELETE -> PendingOperation.delete(variable);
                 case ADD, REMOVE -> {
                     if (limits.validateEntry(variable, remoteOperation.operand()).isPresent()) yield null;
@@ -1090,6 +1018,51 @@ public final class VariableService {
                 : HuskSyncVariableStore.OfflineEditResult.fail(result.message()));
     }
 
+    public CompletableFuture<YOVOperationResult> compareAndSetVariable(
+            UUID id, String variable, String expected, String value) {
+        if (!Bukkit.isPrimaryThread()) {
+            return scheduleMutation(sessionPlayer(id), () -> compareAndSetVariable(id, variable, expected, value));
+        }
+        if (!acceptingMutations || retired) return mutationAdmissionRejected();
+        String key = normalizeVariable(variable);
+        if (id == null || key == null || value == null) return failedOperation("Invalid conditional edit.");
+        var replacement = new YovDeltaOperation.Replacement(expected, value);
+        if (!validReplacement(key, replacement)) return limitRejectedOperation("Invalid conditional edit size.");
+        var online = Bukkit.getPlayer(id);
+        if (online != null) return mutateOnline(online, PendingOperation.conditional(key, replacement), true);
+        return store.editOffline(id, YovDeltaOperation.conditional(key, replacement), variables -> {
+            applyDefaultValues(variables, getDefaultVariables());
+            if (!replacement.matches(variables.get(key)))
+                return HuskSyncVariableStore.OfflineEditResult.fail("Variable changed. Read it again.");
+            variables.put(key, value);
+            return validateOfflineMutation(variables, value);
+        }).thenApply(result -> operationResult(result, "Variable replaced."));
+    }
+
+    private boolean validReplacement(String key, YovDeltaOperation.Replacement replacement) {
+        return limits.validateEntry(key, replacement.value()).isEmpty()
+                && (replacement.expected() == null || limits.validateEntry(key, replacement.expected()).isEmpty());
+    }
+
+    public YOVOperationResult adjustReady(Player player, Map<String, BigDecimal> deltas) {
+        if (!Bukkit.isPrimaryThread() || player == null || !player.isOnline()
+                || Bukkit.getPlayer(player.getUniqueId()) != player)
+            return YOVOperationResult.failure("A current online session is required.");
+        if (deltas == null || deltas.isEmpty() || deltas.size() > 32)
+            return YOVOperationResult.failure("Expected 1 to 32 changes.");
+        Map<String, BigDecimal> normalized = new LinkedHashMap<>();
+        for (var entry : deltas.entrySet()) {
+            String name = normalizeVariable(entry.getKey());
+            BigDecimal amount = entry.getValue();
+            if (name == null || limits.validateName(name).isPresent() || amount == null
+                    || amount.signum() == 0 || validateNumericSize(amount).isPresent()
+                    || normalized.putIfAbsent(name, amount) != null)
+                return YOVOperationResult.failure("Invalid or duplicate numeric change.");
+        }
+        // requireReadySession rejects SYNCING and never admits this operation to the offline/queued paths.
+        return mutateOnline(player, PendingOperation.batch(normalized), true).resultNow();
+    }
+
     private CompletableFuture<YOVOperationResult> mutateOnline(Player player, PendingOperation operation) {
         return mutateOnline(player, operation, false);
     }
@@ -1098,6 +1071,7 @@ public final class VariableService {
                                                                 PendingOperation operation,
                                                                 boolean requireReadySession) {
         if (retired || !acceptingMutations) return mutationAdmissionRejected();
+        if (!PlayerTarget.mayEdit(player)) return failedOperation("Player identity is not ready.");
         PlayerState state = states.get(player.getUniqueId());
         if (requireReadySession && (state == null || state.sessionPlayer != player)) {
             return CompletableFuture.completedFuture(YOVOperationResult.failure(
@@ -1572,15 +1546,6 @@ public final class VariableService {
         return uuidByName.get(normalizePlayer(requestedName));
     }
 
-    private Player findOnlinePlayer(String playerName) {
-        if (playerName == null || playerName.isBlank()) return null;
-        Player exact = Bukkit.getPlayerExact(playerName);
-        if (exact != null) return exact;
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            if (player.getName().equalsIgnoreCase(playerName)) return player;
-        }
-        return null;
-    }
 
     public String normalizePlayer(String playerName) {
         return playerName == null ? "" : playerName.trim().toLowerCase(Locale.ROOT);
@@ -1861,7 +1826,7 @@ public final class VariableService {
 
     private enum Phase { SYNCING, READY, FAILED, CLOSING }
 
-    private enum OperationType { SET, DELETE, ADD, REMOVE, CLEAR }
+    private enum OperationType { SET, DELETE, ADD, REMOVE, CLEAR, BATCH, COMPARE_AND_SET }
 
     private record NumericCalculation(String value, String error) {
         private static NumericCalculation success(String value) {
@@ -1930,6 +1895,8 @@ public final class VariableService {
 
     private static final class PendingOperation {
         private final OperationType type;
+        private Map<String, BigDecimal> batch;
+        private YovDeltaOperation.Replacement conditional;
         private final String variable;
         private final String value;
         private final BigDecimal amount;
@@ -1961,6 +1928,18 @@ public final class VariableService {
             return new PendingOperation(OperationType.REMOVE, variable, null, amount);
         }
 
+        private static PendingOperation conditional(String variable, YovDeltaOperation.Replacement change) {
+            var operation = new PendingOperation(OperationType.COMPARE_AND_SET, variable, change.value(), null);
+            operation.conditional = change;
+            return operation;
+        }
+
+        private static PendingOperation batch(Map<String, BigDecimal> changes) {
+            var operation = new PendingOperation(OperationType.BATCH, null, null, null);
+            operation.batch = Map.copyOf(changes);
+            return operation;
+        }
+
         private static PendingOperation clear() {
             return new PendingOperation(OperationType.CLEAR, null, null, null);
         }
@@ -1969,6 +1948,32 @@ public final class VariableService {
             errorMessage = null;
             limitRejected = false;
             switch (type) {
+                case COMPARE_AND_SET -> {
+                    if (!conditional.matches(variables.get(variable))) {
+                        errorMessage = "Variable changed. Read it again.";
+                        return;
+                    }
+                    variables.put(variable, value);
+                    resultValue = value;
+                }
+                case BATCH -> {
+                    Map<String, String> staged = new LinkedHashMap<>(variables);
+                    for (var change : batch.entrySet()) {
+                        var single = add(change.getKey(), change.getValue());
+                        single.applyTo(staged, service);
+                        if (single.errorMessage != null) {
+                            errorMessage = single.errorMessage;
+                            limitRejected = single.limitRejected;
+                            return;
+                        }
+                        if (change.getValue().signum() < 0 && new BigDecimal(single.resultValue).signum() < 0) {
+                            errorMessage = "Insufficient balance for '" + change.getKey() + "'.";
+                            return;
+                        }
+                    }
+                    variables.putAll(staged);
+                    resultValue = Integer.toString(batch.size());
+                }
                 case SET -> {
                     variables.put(variable, value);
                     resultValue = value;
@@ -2011,10 +2016,11 @@ public final class VariableService {
                 return;
             }
             String message = switch (type) {
-                case SET -> "Variable set.";
+                case SET, COMPARE_AND_SET -> "Variable set.";
                 case DELETE -> "Variable deleted.";
                 case ADD, REMOVE -> "Variable updated.";
                 case CLEAR -> "Variables cleared.";
+                case BATCH -> "Variables updated together.";
             };
             future.complete(YOVOperationResult.success(message, resultValue, snapshot));
         }

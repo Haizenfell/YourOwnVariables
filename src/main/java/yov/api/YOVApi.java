@@ -14,6 +14,25 @@ import java.util.function.Function;
 
 public interface YOVApi {
 
+    /**
+     * Replace only when the stored value still equals the raw value the caller read.
+     * A null expected value means absent. The owning server performs the comparison.
+     */
+    default @NotNull CompletableFuture<YOVOperationResult> compareAndSetVariable(
+            @NotNull UUID id, @NotNull String variable, @Nullable String expected, @NotNull String replacement) {
+        return CompletableFuture.completedFuture(YOVOperationResult.failure("Conditional edits are unavailable."));
+    }
+
+    /**
+     * Apply a small set of signed numeric deltas to this exact online session in one publication.
+     * Main thread only, no queue, no offline write. A debit cannot make its balance negative.
+     * Success confirms the current YOV snapshot. HuskSync persists the snapshot on its usual schedule.
+     */
+    default @NotNull YOVOperationResult adjustReady(@NotNull org.bukkit.entity.Player player,
+                                                    @NotNull Map<String, BigDecimal> deltas) {
+        return YOVOperationResult.failure("This YOV provider does not support batch changes.");
+    }
+
     /** Maximum UTF-8 bytes for stored values and numeric input strings. */
     default int getMaxValueBytes() {
         return 16_384;

@@ -1,8 +1,10 @@
-# YourOwnVariables (YOV)
+# YourOwnVariables (YOV) 6.2
+
+Upgrade every backend together. Keep the existing HuskSync data identifier and stored variables. The new conditional update requests require 6.2 on the owner too. A backend with TwilightIdentity waits for local profile readiness. In the shared registry it also checks session and saving records before an offline edit. Resolve addresses explicitly and keep receipts for business operations that must run once.
 
 ## API dependency (JitPack)
 
-The published `6.0` coordinates below cover the original API. To compile against this working tree, run `mvn install` and use the local `yov:YourOwnVariables:6.1-SNAPSHOT` dependency described below. Once a revision containing the changes has been published, JitPack can also resolve its commit SHA.
+The published `6.0` coordinates below cover the original API. To compile against this working tree, run `mvn install` and use the local `yov:YourOwnVariables:6.2` dependency described below. Once a revision containing the changes has been published, JitPack can also resolve its commit SHA.
 
 ### Maven
 
@@ -140,7 +142,7 @@ If a target is omitted, the sender must be a player and the command targets that
 
 The `set` value is exactly one argument without spaces. For example, `/yov set greeting hello Steve` stores `hello` for Steve; it does not store `hello Steve` for the sender.
 
-Run `/yov add coins 5 Steve` **once** on any backend in the cluster. Each invocation is a separate credit. After confirmation, `/yov check coins Steve` on any backend reads the shared balance. A choice such as `/yov set selected night Steve` follows the player across servers in the same way. For players elsewhere or offline, use the exact stored name or the Java API with a UUID. A database lookup can be ambiguous if several accounts share a name.
+Run `/yov add coins 5 Steve` once on the current backend. Names refer to ready online players only. Other backends can resolve an active name through TwilightIdentity in `enforce`. For remote, delayed or offline commands pass `uuid:<canonical UUID>` instead. For example, `/yov check coins uuid:00000000-0000-4000-8000-000000000001`. For the Java API pass a UUID directly. Every invocation is a separate operation.
 
 The trailing `-s` flag hides successes and failures for `set`, `add`, `rem`, `delete` and `userclear`. A successful Bukkit command dispatch only confirms command handling. Use the API result for rewards that require confirmation.
 
@@ -296,7 +298,7 @@ For a remote dependency, use the [JitPack setup above](#api-dependency-jitpack).
 <dependency>
     <groupId>yov</groupId>
     <artifactId>YourOwnVariables</artifactId>
-    <version>6.1-SNAPSHOT</version>
+    <version>6.2</version>
     <scope>provided</scope>
 </dependency>
 ```
@@ -347,6 +349,8 @@ Alternatively, call `whenPlayerReady(UUID)`. For nonlocal players, use `getCurre
 | `getVariable(UUID/String, variable)` | Immediate ready local value, or `null`. |
 | `getVariableOrDefault(UUID/String, variable, fallback)` | Immediate local value, or the supplied fallback. |
 | `getVariables(UUID/String)` | Immutable ready local map, or an empty map. |
+| `adjustReady(Player, deltas)` | Main thread, one ready session, signed numeric deltas applied together. |
+| `compareAndSetVariable(UUID, name, expected, replacement)` | Conditional update checked by the owner, including a confirmed offline edit. |
 | `whenPlayerReady(UUID)` | Future for the current local session's ready map. |
 | `getCurrentVariable(UUID/String, variable)` | Future containing the current value as an Optional. |
 | `getCurrentVariables(UUID/String)` | Future containing an immutable current map. |

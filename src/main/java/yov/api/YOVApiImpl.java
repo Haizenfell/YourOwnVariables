@@ -47,6 +47,18 @@ public final class YOVApiImpl implements YOVApi {
     }
 
     @Override
+    public CompletableFuture<YOVOperationResult> compareAndSetVariable(UUID id, String variable, String expected, String replacement) {
+        return mutate(session(id), () -> service().compareAndSetVariable(id, variable, expected, replacement));
+    }
+
+    @Override
+    public YOVOperationResult adjustReady(Player player, Map<String, BigDecimal> deltas) {
+        if (closed || !plugin.isEnabled() || !Bukkit.isPrimaryThread())
+            return YOVOperationResult.failure("Requires a running YOV service on the main thread.");
+        return service().adjustReady(player, deltas);
+    }
+
+    @Override
     public int getMaxValueBytes() {
         VariableLimits limits = plugin.getVariableLimits();
         return limits == null ? YOVApi.super.getMaxValueBytes() : limits.maxValueBytes();

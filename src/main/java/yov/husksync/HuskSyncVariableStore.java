@@ -1,5 +1,7 @@
 package yov.husksync;
 
+import yov.service.PlayerTarget;
+
 import net.william278.husksync.BukkitHuskSync;
 import net.william278.husksync.api.BukkitHuskSyncAPI;
 import net.william278.husksync.data.Data;
@@ -453,21 +455,9 @@ public class HuskSyncVariableStore {
     }
 
     public CompletableFuture<CurrentSnapshot> currentSnapshot(String playerName) {
-        if (!isReady()) return CompletableFuture.failedFuture(new IllegalStateException("HuskSync is not ready."));
-        if (playerName == null || playerName.isBlank()) {
-            return CompletableFuture.failedFuture(new IllegalArgumentException("Player name must not be blank."));
-        }
-
-        BukkitHuskSync backend = huskSync;
-        return awaitOfflineEditReservations()
-                .thenCompose(ignored -> supplyStorage(() -> backend.getDatabase().getUserByName(playerName))
-                        .orTimeout(userLookupTimeoutMillis, TimeUnit.MILLISECONDS))
-                .thenCompose(found -> {
-                    User user = found.orElseThrow(() -> new IllegalArgumentException(
-                            "Player '" + playerName + "' was not found in HuskSync."));
-                    requireExactName(user, playerName);
-                    return awaitQueue(offlineEditQueues, user.getUuid()).thenCompose(ignored -> readCurrent(user));
-                });
+        return PlayerTarget.resolve(playerName).thenCompose(id -> id == null
+                ? CompletableFuture.failedFuture(new IllegalArgumentException("Unverified player. Use uuid:<UUID>."))
+                : currentSnapshot(id));
     }
 
     public CompletableFuture<Map<String, String>> pullCurrentStrict(UUID playerId) {
@@ -499,13 +489,6 @@ public class HuskSyncVariableStore {
                     return CompletableFuture.failedFuture(new IllegalArgumentException(
                             "Player '" + playerId + "' was not found in HuskSync."));
                 });
-    }
-
-    private static void requireExactName(User user, String name) {
-        if (!name.equals(user.getName())) {
-            throw new OfflineSnapshot.Conflict(
-                    "HuskSync returned a different player name. Use the exact spelling or the UUID.");
-        }
     }
 
     private CompletableFuture<Optional<DataSnapshot.Packed>> queryOnline(User user) {
@@ -565,37 +548,9 @@ public class HuskSyncVariableStore {
     public CompletableFuture<OfflineEditResult> editOffline(String playerName,
                                                             YovDeltaOperation operation,
                                                             Function<Map<String, String>, OfflineEditResult> editor) {
-        if (playerName == null || playerName.isBlank() || operation == null || editor == null) {
-            return CompletableFuture.completedFuture(OfflineEditResult.fail("HuskSync is not ready."));
-        }
-
-        synchronized (lifecycleLock) {
-            if (!isReady() || !acceptingOfflineEdits) {
-                return CompletableFuture.completedFuture(OfflineEditResult.fail("HuskSync is not ready."));
-            }
-            OfflineEditPermit permit = reserveGlobalOfflinePermit();
-            if (permit == null) return globalBackpressureFailure();
-            String requestedName = playerName;
-            BukkitHuskSync currentHuskSync = huskSync;
-            Identifier currentIdentifier = identifier;
-            return trackOfflineEdit(reserveNameEdit(
-                    () -> supplyStorage(() -> currentHuskSync.getDatabase().getUserByName(playerName))
-                            .orTimeout(userLookupTimeoutMillis, TimeUnit.MILLISECONDS),
-                    user -> {
-                        requireExactName(user, requestedName);
-                        if (!reservePlayerOfflinePermit(permit, user.getUuid())) {
-                            return playerBackpressureFailure(user.getUuid());
-                        }
-                        return enqueueOfflineEdit(
-                                offlineEditQueues,
-                                user.getUuid(),
-                                () -> editCurrentData(
-                                        user, currentHuskSync, currentIdentifier,
-                                        operation, editor));
-                    },
-                    "Player '" + requestedName + "' was not found in HuskSync.")
-                    .exceptionally(error -> offlineFailure(requestedName, error)), permit);
-        }
+        return PlayerTarget.resolve(playerName).thenCompose(id -> id == null
+                ? CompletableFuture.completedFuture(OfflineEditResult.fail("Unverified player. Use uuid:<UUID>."))
+                : editOffline(id, operation, editor));
     }
 
     public CompletableFuture<OfflineEditResult> editOffline(UUID playerId,
@@ -703,50 +658,6 @@ public class HuskSyncVariableStore {
                 return;
             }
             pipe(enqueueOfflineEdit(offlineEditQueues, playerId, operationSupplier), exposed);
-        });
-        offlineEditReservationTail = reservation.handle((ignored, error) -> {
-            if (error != null) exposed.completeExceptionally(error);
-            return null;
-        });
-        return exposed;
-    }
-
-    private CompletableFuture<OfflineEditResult> reserveNameEdit(
-            Supplier<CompletableFuture<Optional<User>>> userLookup,
-            Function<User, CompletableFuture<OfflineEditResult>> operationFactory,
-            String missingUserMessage) {
-        CompletableFuture<OfflineEditResult> exposed = new CompletableFuture<>();
-        final CompletableFuture<Optional<User>> lookup;
-        try {
-            lookup = userLookup.get();
-        } catch (RuntimeException error) {
-            exposed.completeExceptionally(error);
-            return exposed;
-        }
-        CompletableFuture<Void> previous = normalized(offlineEditReservationTail);
-        CompletableFuture<Void> reservation = previous.thenCompose(ignored -> {
-            if (closed) {
-                exposed.complete(OfflineEditResult.fail(
-                        "YOV storage was closed before the edit started."));
-                return CompletableFuture.completedFuture(null);
-            }
-            return lookup.handle((optionalUser, error) -> {
-                if (error != null) {
-                    exposed.completeExceptionally(error);
-                } else if (closed) {
-                    exposed.complete(OfflineEditResult.fail(
-                            "YOV storage was closed before the edit started."));
-                } else if (optionalUser == null || optionalUser.isEmpty()) {
-                    exposed.complete(OfflineEditResult.fail(missingUserMessage));
-                } else {
-                    try {
-                        pipe(operationFactory.apply(optionalUser.get()), exposed);
-                    } catch (RuntimeException operationError) {
-                        exposed.completeExceptionally(operationError);
-                    }
-                }
-                return null;
-            });
         });
         offlineEditReservationTail = reservation.handle((ignored, error) -> {
             if (error != null) exposed.completeExceptionally(error);
@@ -873,7 +784,11 @@ public class HuskSyncVariableStore {
                                 .thenCompose(ignored -> prepareOfflineEdit(backend, bus, user, key, editor, waits + 1));
                     }
                     // A timed-out read must never start a write. Once insertion begins, await confirmation.
-                    return supplyStorage(() -> saveOffline(backend, bus, user, key, base, editor));
+                    return PlayerTarget.mayEditOffline(plugin, user.getUuid()).thenCompose(allowed -> {
+                        if (!allowed) return CompletableFuture.completedFuture(OfflineEditResult.fail(
+                                "The identity registry has not cleared this profile. No offline edit was made."));
+                        return supplyStorage(() -> saveOffline(backend, bus, user, key, base, editor));
+                    });
                 });
     }
 

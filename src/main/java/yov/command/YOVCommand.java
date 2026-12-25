@@ -10,6 +10,7 @@ import org.jetbrains.annotations.Nullable;
 import yov.YOVPlugin;
 import yov.metrics.YOVMetrics;
 import yov.service.VariableService;
+import yov.service.PlayerTarget;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -68,7 +69,7 @@ public class YOVCommand implements TabExecutor {
                 if (parsed == null) {
                     return usage(sender, "/yov set <variable> <value> [player] [-s]");
                 }
-                variableService.setVariable(parsed.player(), parsed.variable(), parsed.value(), sender, silent);
+                variableService.setVariable(parsed.player().argument(), parsed.variable(), parsed.value(), sender, silent);
                 return true;
             }
             case "add" -> {
@@ -76,7 +77,7 @@ public class YOVCommand implements TabExecutor {
                 if (parsed == null) {
                     return usage(sender, "/yov add <variable> <amount> [player] [-s]");
                 }
-                variableService.addVariable(parsed.player(), parsed.variable(), parsed.amount(), sender, silent);
+                variableService.addVariable(parsed.player().argument(), parsed.variable(), parsed.amount(), sender, silent);
                 return true;
             }
             case "rem", "remove" -> {
@@ -84,7 +85,7 @@ public class YOVCommand implements TabExecutor {
                 if (parsed == null) {
                     return usage(sender, "/yov rem <variable> <amount> [player] [-s]");
                 }
-                variableService.remVariable(parsed.player(), parsed.variable(), parsed.amount(), sender, silent);
+                variableService.remVariable(parsed.player().argument(), parsed.variable(), parsed.amount(), sender, silent);
                 return true;
             }
             case "delete", "del" -> {
@@ -92,7 +93,7 @@ public class YOVCommand implements TabExecutor {
                 if (parsed == null) {
                     return usage(sender, "/yov delete <variable> [player] [-s]");
                 }
-                variableService.deleteVariable(parsed.player(), parsed.variable(), sender, silent);
+                variableService.deleteVariable(parsed.player().argument(), parsed.variable(), sender, silent);
                 return true;
             }
             case "check" -> {
@@ -100,15 +101,15 @@ public class YOVCommand implements TabExecutor {
                 if (parsed == null) {
                     return usage(sender, "/yov check <variable> [player]");
                 }
-                variableService.checkVariable(parsed.player(), parsed.variable(), sender);
+                variableService.checkVariable(parsed.player().argument(), parsed.variable(), sender);
                 return true;
             }
             case "userclear" -> {
-                String player = args.size() == 2 ? resolvePlayer(sender, args, 1) : null;
+                PlayerTarget player = args.size() == 2 ? resolvePlayer(sender, args, 1) : null;
                 if (player == null) {
                     return usage(sender, "/yov userclear <player> [-s]");
                 }
-                variableService.clearPlayerVariables(player, sender, silent);
+                variableService.clearPlayerVariables(player.argument(), sender, silent);
                 return true;
             }
             default -> {
@@ -168,6 +169,7 @@ public class YOVCommand implements TabExecutor {
         sender.sendMessage(YOVPlugin.PREFIX + "§e/yov delete <variable> [player] [-s]");
         sender.sendMessage(YOVPlugin.PREFIX + "§e/yov check <variable> [player]");
         sender.sendMessage(YOVPlugin.PREFIX + "§e/yov userclear <player> [-s]");
+        sender.sendMessage(YOVPlugin.PREFIX + "§7Player = current full name or §fuuid:<UUID>§7. Use a UUID for offline edits.");
         sender.sendMessage(YOVPlugin.PREFIX + "§7Console must always specify the player as the last positional argument.");
     }
 
@@ -221,31 +223,31 @@ public class YOVCommand implements TabExecutor {
 
     private ParsedSet parseSet(CommandSender sender, List<String> args) {
         if (args.size() < 3 || args.size() > 4) return null;
-        String player = resolvePlayer(sender, args, 3);
+        PlayerTarget player = resolvePlayer(sender, args, 3);
         if (player == null || args.get(2).isBlank()) return null;
         return new ParsedSet(player, args.get(1), args.get(2));
     }
 
     private ParsedNumeric parseNumeric(CommandSender sender, List<String> args) {
         if (args.size() < 3 || args.size() > 4) return null;
-        String player = resolvePlayer(sender, args, 3);
+        PlayerTarget player = resolvePlayer(sender, args, 3);
         if (player == null) return null;
         return new ParsedNumeric(player, args.get(1), args.get(2));
     }
 
     private ParsedTarget parseTarget(CommandSender sender, List<String> args) {
         if (args.size() < 2 || args.size() > 3) return null;
-        String player = resolvePlayer(sender, args, 2);
+        PlayerTarget player = resolvePlayer(sender, args, 2);
         if (player == null) return null;
         return new ParsedTarget(player, args.get(1));
     }
 
-    private @Nullable String resolvePlayer(CommandSender sender, List<String> args, int playerIndex) {
+    private @Nullable PlayerTarget resolvePlayer(CommandSender sender, List<String> args, int playerIndex) {
         if (args.size() > playerIndex) {
             String player = args.get(playerIndex);
-            return player.isBlank() || player.startsWith("-") ? null : player;
+            return PlayerTarget.parse(player);
         }
-        return sender instanceof Player player ? player.getName() : null;
+        return sender instanceof Player player ? new PlayerTarget(player.getUniqueId(), null) : null;
     }
 
     private List<String> variableNames() {
@@ -256,6 +258,7 @@ public class YOVCommand implements TabExecutor {
         List<String> players = new ArrayList<>();
         for (Player player : Bukkit.getOnlinePlayers()) {
             players.add(player.getName());
+            if (prefix.startsWith("uuid:")) players.add("uuid:" + player.getUniqueId());
         }
         return filterList(players, prefix);
     }
@@ -266,6 +269,7 @@ public class YOVCommand implements TabExecutor {
         List<String> suggestions = new ArrayList<>();
         for (Player player : Bukkit.getOnlinePlayers()) {
             suggestions.add(player.getName());
+            if (prefix.startsWith("uuid:")) suggestions.add("uuid:" + player.getUniqueId());
         }
         if (allowSilent && sender instanceof Player) {
             suggestions.add("-s");
@@ -290,13 +294,13 @@ public class YOVCommand implements TabExecutor {
         return filtered;
     }
 
-    private record ParsedSet(String player, String variable, String value) {
+    private record ParsedSet(PlayerTarget player, String variable, String value) {
     }
 
-    private record ParsedNumeric(String player, String variable, String amount) {
+    private record ParsedNumeric(PlayerTarget player, String variable, String amount) {
     }
 
-    private record ParsedTarget(String player, String variable) {
+    private record ParsedTarget(PlayerTarget player, String variable) {
     }
 
 }
